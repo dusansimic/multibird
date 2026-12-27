@@ -44,7 +44,17 @@ jobs:
       - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
           version: 2026.12.12
+      # The HostNet tests make their own network namespace. Ubuntu does not
+      # permit this to unprivileged programs unless it is turned on.
+      - name: Permit unprivileged network namespaces
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe -a dummy bridge wireguard
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: mise run test
+        env:
+          # A skipped namespace test must not pass without notice.
+          MULTIBIRD_REQUIRE_NETNS: ${{ runner.os == 'Linux' && '1' || '0' }}
 
   cross:
     runs-on: ubuntu-latest
