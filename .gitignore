@@ -4,3 +4,6 @@
 *.out
 mise.local.toml
 .env
+
+# State of the test lab (tokens and keys).
+/.lab/

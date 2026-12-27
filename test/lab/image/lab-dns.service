@@ -1,0 +1,13 @@
+[Unit]
+Description=Give systemd-resolved the DNS server of the lab network
+After=systemd-resolved.service
+Requires=systemd-resolved.service
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/lab-dns
+
+[Install]
+WantedBy=multi-user.target
