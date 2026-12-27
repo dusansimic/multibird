@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 64 64" role="img" aria-label="multibird">
+  <defs>
+    <path id="b" d="M-18 -4Q-8 -13 0 -1Q8 -13 18 -4Q8 -4 0 9Q-8 -4 -18 -4Z"/>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#0b0f14"/>
+  <g stroke-width="1.6" stroke-linejoin="round">
+    <use xlink:href="#b" transform="translate(37 20) scale(1.2)" fill="#60a5fa" stroke="#60a5fa"/>
+    <use xlink:href="#b" transform="translate(20 38) scale(.86)" fill="#4ade80" stroke="#4ade80"/>
+    <use xlink:href="#b" transform="translate(44 49) scale(.86)" fill="#fbbf24" stroke="#fbbf24"/>
+  </g>
+</svg>
