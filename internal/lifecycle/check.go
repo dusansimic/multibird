@@ -37,6 +37,9 @@ type CheckResult struct {
 	Report *collision.Report
 	// Err tells why the networks could not be read.
 	Err error
+	// GuardSkipped are the routes that the guard removed. They are not part of
+	// the check.
+	GuardSkipped []registry.GuardRoute
 }
 
 // Check compares the named profiles, or all profiles, with the host and with
@@ -82,7 +85,7 @@ func (m *Manager) Check(ctx context.Context, names []string, o CheckOptions) ([]
 	results := make([]CheckResult, len(profiles))
 	claims := map[string][]collision.Claim{}
 	for i, p := range profiles {
-		results[i] = CheckResult{Profile: p.Name}
+		results[i] = CheckResult{Profile: p.Name, GuardSkipped: m.guardRemoved(p.Name)}
 		c, err := m.currentClaims(ctx, p, o.Login, &results[i])
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 
 	"github.com/dusansimic/multibird/internal/collision"
 	"github.com/dusansimic/multibird/internal/registry"
@@ -46,6 +47,13 @@ func (m *Manager) Gate(ctx context.Context, name string) (err error) {
 	if err != nil {
 		return err
 	}
+	// The daemon does not use the routes that the guard removed, also after a
+	// reboot. The guard checks them again while the profile runs.
+	claims := snapshot.Claims
+	for _, r := range m.guardRemoved(name) {
+		claims = slices.DeleteFunc(slices.Clone(claims), func(c collision.Claim) bool { return c.RouteID == r.ID })
+		m.logf("profile %s: the guard still skips the route %s: %s", name, printable(r.ID), r.Reason)
+	}
 	// Only profiles that start or run can stop this start.
 	var others []collision.Claim
 	for _, other := range reg.Names() {
@@ -61,14 +69,14 @@ func (m *Manager) Gate(ctx context.Context, name string) (err error) {
 		}
 		others = append(others, claim.Claims...)
 	}
-	report, err := m.compare(ctx, p, snapshot.Claims, others, collision.Options{})
+	report, err := m.compare(ctx, p, claims, others, collision.Options{})
 	if err != nil {
 		return err
 	}
 	if blocked(report) {
 		return fmt.Errorf("%w\n%s", ErrCollision, text(report))
 	}
-	if err := m.Store.SaveClaim(registry.NewNetworks(name, snapshot.Claims)); err != nil {
+	if err := m.Store.SaveClaim(registry.NewNetworks(name, claims)); err != nil {
 		return err
 	}
 	return m.Store.RemoveRejection(name)

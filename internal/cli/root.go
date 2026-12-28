@@ -118,6 +118,7 @@ necessary.`,
 		a.doctorCommand(),
 		a.gateCommand(),
 		a.releaseCommand(),
+		a.guardCommand(),
 		newVersionCommand(version),
 	)
 	return root

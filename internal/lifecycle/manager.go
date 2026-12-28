@@ -200,6 +200,12 @@ func (m *Manager) compare(ctx context.Context, p registry.Profile, claims, other
 	if err != nil {
 		return collision.Report{}, fmt.Errorf("read the networks of the host: %w", err)
 	}
+	return compareWith(p, claims, host, others, opts), nil
+}
+
+// compareWith is compare with the networks of the host that were read before.
+func compareWith(p registry.Profile, claims, host, others []collision.Claim, opts collision.Options) collision.Report {
+	host = slices.Clone(host)
 	// The servers of the profile are not networks of the profile. A route of
 	// the profile must not contain them.
 	var candidate []collision.Claim
@@ -215,7 +221,7 @@ func (m *Manager) compare(ctx context.Context, p registry.Profile, claims, other
 		Profile:   p.Name,
 		Candidate: candidate,
 		Findings:  collision.Check(candidate, append(host, others...), opts),
-	}, nil
+	}
 }
 
 // blocked reports whether a report does not permit the start.

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -84,7 +85,8 @@ func (a *app) listCommand() *cobra.Command {
 			}
 			w := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 			rows := []string{"NAME\tSTATE\tBOOT\tINTERFACE\tADDRESS\tPEERS\tROUTES"}
-			var notes, rejected []string
+			// problems are the lines below the table.
+			var notes, problems []string
 			for _, s := range statuses {
 				peers, routes := "-", "-"
 				if s.Peers != nil {
@@ -108,8 +110,14 @@ func (a *app) listCommand() *cobra.Command {
 					boot = "yes"
 				}
 				rows = append(rows, strings.Join([]string{s.Name, s.State, boot, s.Interface, address, peers, routes}, "\t"))
+				for _, r := range s.GuardSkipped {
+					problems = append(problems, fmt.Sprintf("%s: the guard skips the route %s: %s (details: multibird status %s)", s.Name, printable(r.ID), printable(r.Reason), s.Name))
+				}
+				for _, alert := range s.Alerts {
+					problems = append(problems, fmt.Sprintf("%s: warning: %s", s.Name, printable(alert)))
+				}
 				if s.State == lifecycle.StateRejected {
-					rejected = append(rejected, fmt.Sprintf("%s: not started: %s (details: multibird status %s)", s.Name, printable(whyNotStarted(s.Reason)), s.Name))
+					problems = append(problems, fmt.Sprintf("%s: not started: %s (details: multibird status %s)", s.Name, printable(whyNotStarted(s.Reason)), s.Name))
 				}
 				if s.Note != "" && !slices.Contains(notes, s.Note) {
 					notes = append(notes, s.Note)
@@ -121,7 +129,7 @@ func (a *app) listCommand() *cobra.Command {
 			if err := w.Flush(); err != nil {
 				return err
 			}
-			for _, line := range rejected {
+			for _, line := range problems {
 				if _, err := fmt.Fprintln(a.stdout, line); err != nil {
 					return err
 				}
@@ -192,10 +200,23 @@ func writeStatus(b *strings.Builder, s lifecycle.ProfileStatus) {
 	label := "routes"
 	for _, r := range s.Routes {
 		value := printable(r.ID) + " " + printable(r.Range+strings.Join(r.Domains, ", "))
-		if !r.Selected {
+		switch {
+		case r.SkippedByGuard:
+			value += " (skipped by the guard)"
+		case !r.Selected:
 			value += " (skipped)"
 		}
 		line(label, value)
+		label = ""
+	}
+	label = "guard"
+	for _, r := range s.GuardSkipped {
+		line(label, fmt.Sprintf("skips %s since %s: %s", printable(r.ID), r.Since.Local().Format(time.DateTime), printable(r.Reason)))
+		label = ""
+	}
+	label = "warning"
+	for _, alert := range s.Alerts {
+		line(label, printable(alert))
 		label = ""
 	}
 	if s.Reason != "" {

@@ -22,6 +22,8 @@ type checkJSON struct {
 	Claims       []collision.Claim   `json:"claims"`
 	Findings     []collision.Finding `json:"findings"`
 	Error        string              `json:"error,omitempty"`
+	// GuardSkipped are the IDs of the routes that the guard removed.
+	GuardSkipped []string `json:"guardSkipped,omitempty"`
 }
 
 func (a *app) checkCommand() *cobra.Command {
@@ -65,6 +67,9 @@ func (a *app) printCheck(results []lifecycle.CheckResult, asJSON bool) error {
 			if r.Err != nil {
 				j.Error = r.Err.Error()
 			}
+			for _, g := range r.GuardSkipped {
+				j.GuardSkipped = append(j.GuardSkipped, g.ID)
+			}
 			out.Profiles = append(out.Profiles, j)
 		}
 		e := json.NewEncoder(a.stdout)
@@ -82,6 +87,10 @@ func (a *app) printCheck(results []lifecycle.CheckResult, asJSON bool) error {
 			continue
 		}
 		errs = append(errs, a.printReport(*r.Report))
+		for _, g := range r.GuardSkipped {
+			_, err := fmt.Fprintf(a.stdout, "       Not checked: the guard skips the route %s: %s\n", printable(g.ID), printable(g.Reason))
+			errs = append(errs, err)
+		}
 		if r.Source == lifecycle.SourceSnapshot {
 			_, err := fmt.Fprintf(a.stdout, "       From the snapshot of %s.\n", r.Time.Local().Format(time.DateTime))
 			errs = append(errs, err)

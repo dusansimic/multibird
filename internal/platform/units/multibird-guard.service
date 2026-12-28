@@ -1,0 +1,38 @@
+# The guard runs while a profile runs: each multibird@ unit wants it, and
+# systemd stops it when no active unit wants it.
+[Unit]
+Description=Guard for late routes of NetBird profiles (multibird)
+StopWhenUnneeded=yes
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={{.Binary}} guard
+Restart=on-failure
+RestartSec=2
+StateDirectory=multibird
+RuntimeDirectory=multibird
+# The claims and the lock of the profiles stay when the guard stops.
+RuntimeDirectoryPreserve=yes
+
+# It reads netlink, talks to the daemons and writes its own files. It needs no
+# capability.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

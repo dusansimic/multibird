@@ -83,6 +83,21 @@ func (p Paths) Snapshot(profile string) string {
 	return filepath.Join(p.SnapshotDir(), profile+".json")
 }
 
+// GuardDir has, for each profile, the routes that the guard removed.
+func (p Paths) GuardDir() string { return p.join("var/lib/multibird/guard") }
+
+// GuardMemory is what the guard remembers about the routes of a profile. It
+// stays after a reboot, as the choice of the routes in NetBird does.
+func (p Paths) GuardMemory(profile string) string {
+	return filepath.Join(p.GuardDir(), profile+".json")
+}
+
+// Busy is locked while "multibird up" works on a profile.
+func (p Paths) Busy(profile string) string {
+	// The directory has a dot in its name, so no profile can have it.
+	return filepath.Join(p.join("run/multibird/busy.d"), profile)
+}
+
 // RunRoot has all files of multibird that do not stay after a reboot.
 func (p Paths) RunRoot() string { return p.join("run/multibird") }
 

@@ -41,6 +41,8 @@ type UpResult struct {
 	Changed bool
 	// Status is the state of the daemon of a profile that runs.
 	Status netbird.Status
+	// GuardSkipped are the routes that the guard still holds back.
+	GuardSkipped []registry.GuardRoute
 }
 
 // Up starts a profile: a dry run, the check, and then the start. A profile with
@@ -49,6 +51,12 @@ type UpResult struct {
 // only gets the changes of its routes.
 func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (UpResult, error) {
 	res, err := m.up(ctx, name, o)
+	if err == nil {
+		res.GuardSkipped = m.guardRemoved(name)
+		if guardErr := m.EnsureGuard(ctx); guardErr != nil {
+			m.logf("warning: the guard does not run: %v", guardErr)
+		}
+	}
 	// A failure here does not stop the profile.
 	if err == nil && o.Enable {
 		err = m.Enable(ctx, name)
@@ -69,6 +77,13 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 	}
 	res.Profile = p
 	unit := platform.Unit{Profile: name}
+
+	// The guard leaves the profile alone until this command ends.
+	release, err := m.Store.Hold(name)
+	if err != nil {
+		return res, err
+	}
+	defer release()
 
 	state, err := m.Service.State(ctx, unit)
 	if err != nil {
@@ -116,6 +131,10 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 		}
 	}()
 	if err != nil {
+		return res, err
+	}
+	// The user chose these routes, so the guard must not change them back.
+	if err := m.forgetRoutes(name, o.SkipRoutes); err != nil {
 		return res, err
 	}
 	claims := dry.claims
@@ -213,8 +232,13 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 		res.Report = &final
 		return res, fmt.Errorf("profile %s: %w after the start, stopped it again", name, ErrCollision)
 	}
+	if err := m.forgetRoutes(name, o.UseRoutes); err != nil {
+		return res, err
+	}
 	networks := registry.NewNetworks(name, live)
-	return res, errors.Join(m.Store.SaveClaim(networks), m.Store.SaveSnapshot(networks))
+	claim := networks
+	claim.Strict = o.Strict
+	return res, errors.Join(m.Store.SaveClaim(claim), m.Store.SaveSnapshot(networks))
 }
 
 // reselect changes the routes of a profile that runs. A route that the profile
@@ -302,9 +326,16 @@ func (m *Manager) reselect(ctx context.Context, reg *registry.Registry, p regist
 	if err != nil {
 		return err
 	}
+	if err := m.forgetRoutes(p.Name, slices.Concat(choice.skip, choice.use)); err != nil {
+		return err
+	}
 	res.Changed = overlapsChanged || len(choice.skip)+len(choice.use) > 0
 	networks := registry.NewNetworks(p.Name, claims)
-	return errors.Join(m.Store.SaveClaim(networks), m.Store.SaveSnapshot(networks))
+	claim := networks
+	// A claim that is missing or damaged does not say more than this call.
+	old, _ := m.Store.Claim(p.Name)
+	claim.Strict = o.Strict || old.Strict
+	return errors.Join(m.Store.SaveClaim(claim), m.Store.SaveSnapshot(networks))
 }
 
 // interfaceIsFree fails if the interface of a stopped profile exists. It can

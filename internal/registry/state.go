@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -19,6 +20,13 @@ type Networks struct {
 	Interface string            `json:"interface"`
 	Time      time.Time         `json:"time"`
 	Claims    []collision.Claim `json:"claims"`
+	// The rest is only in claims. Since tells when the profile got each routed
+	// network: if two profiles collide later, the newer route gives way.
+	Since map[netip.Prefix]time.Time `json:"since,omitempty"`
+	// Strict is true if the profile was started with --strict.
+	Strict bool `json:"strict,omitempty"`
+	// Alerts are collisions that the guard found and cannot solve.
+	Alerts []string `json:"alerts,omitempty"`
 }
 
 // Rejection tells why the start gate did not permit a start.
@@ -85,8 +93,25 @@ func (s *Store) Claim(profile string) (Networks, error) {
 	return s.readNetworks(s.paths.Claim(profile), profile)
 }
 
-// SaveClaim reserves the networks of a profile that starts or runs.
+// SaveClaim reserves the networks of a profile that starts or runs. A routed
+// network that the old claim has keeps its time in Since.
 func (s *Store) SaveClaim(n Networks) error {
+	// Without an old claim, or with a damaged one, all networks are new.
+	old, err := s.Claim(n.Profile)
+	if err != nil {
+		old = Networks{}
+	}
+	n.Since = map[netip.Prefix]time.Time{}
+	for _, c := range n.Claims {
+		if c.Kind != collision.KindRouted {
+			continue
+		}
+		since, ok := old.Since[c.Prefix]
+		if !ok {
+			since = n.Time
+		}
+		n.Since[c.Prefix] = since
+	}
 	return writeJSON(s.paths.Claim(n.Profile), n)
 }
 

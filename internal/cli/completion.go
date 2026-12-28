@@ -37,11 +37,19 @@ func (a *app) skippableRoutes(_ *cobra.Command, args []string, _ string) ([]stri
 	if len(args) != 1 || registry.ValidateName(args[0]) != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	snapshot, err := registry.New(platform.NewPaths(a.root)).Snapshot(args[0])
+	store := registry.New(platform.NewPaths(a.root))
+	snapshot, err := store.Snapshot(args[0])
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 	var ids []string
+	// A route that the guard removed is not in the snapshot.
+	memory, err := store.GuardMemory(args[0])
+	if err == nil {
+		for _, r := range memory.Removed() {
+			ids = append(ids, r.ID)
+		}
+	}
 	for _, c := range snapshot.Claims {
 		if c.RouteID != "" {
 			ids = append(ids, c.RouteID)

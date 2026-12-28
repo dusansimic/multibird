@@ -29,7 +29,10 @@ var wrapped = []string{"iptables", "ip6tables"}
 const (
 	unitName      = "multibird@.service"
 	probeUnitName = "multibird-probe@.service"
+	guardUnitName = "multibird-guard.service"
 )
+
+var unitNames = []string{unitName, probeUnitName, guardUnitName}
 
 // systemd controls the units with systemctl.
 type systemd struct {
@@ -87,7 +90,7 @@ func (s systemd) files(netbird string) ([]installedFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{unitName, probeUnitName} {
+	for _, name := range unitNames {
 		data, err := renderUnit(s.paths, name, netbird)
 		if err != nil {
 			return nil, err
@@ -111,7 +114,11 @@ func (s systemd) Install(ctx context.Context, netbird string) error {
 	if err := write(files); err != nil {
 		return err
 	}
-	_, err = systemctl(ctx, "daemon-reload")
+	if _, err := systemctl(ctx, "daemon-reload"); err != nil {
+		return err
+	}
+	// A guard that runs has the program from before this install.
+	_, err = systemctl(ctx, "try-restart", guardUnitName)
 	return err
 }
 
@@ -153,7 +160,10 @@ func renderUnit(paths Paths, name, netbird string) ([]byte, error) {
 
 // Uninstall implements Service.
 func (s systemd) Uninstall(ctx context.Context) error {
-	for _, name := range []string{unitName, probeUnitName} {
+	// The guard stops by itself without profiles, but not at once. It fails if
+	// the unit file is gone already, which is not a problem.
+	_, _ = systemctl(ctx, "stop", guardUnitName)
+	for _, name := range unitNames {
 		if err := os.Remove(filepath.Join(s.paths.UnitDir(), name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("remove %s: %w", name, err)
 		}
@@ -174,7 +184,7 @@ func (s systemd) Uninstall(ctx context.Context) error {
 	}
 	// systemd keeps a failed instance in its list after the unit file is gone.
 	// The command fails if there is none.
-	_, _ = systemctl(ctx, "reset-failed", "multibird@*.service", "multibird-probe@*.service")
+	_, _ = systemctl(ctx, "reset-failed", "multibird@*.service", "multibird-probe@*.service", guardUnitName)
 	return nil
 }
 
@@ -230,6 +240,21 @@ func parseState(out string) UnitState {
 		}
 	}
 	return state
+}
+
+// StartGuard implements Service.
+func (s systemd) StartGuard(ctx context.Context) error {
+	_, err := systemctl(ctx, "start", guardUnitName)
+	return err
+}
+
+// GuardState implements Service.
+func (s systemd) GuardState(ctx context.Context) (UnitState, error) {
+	out, err := systemctl(ctx, "show", guardUnitName, "--property=ActiveState,UnitFileState,Result")
+	if err != nil {
+		return UnitState{}, err
+	}
+	return parseState(out), nil
 }
 
 // SetEnabled implements Service.

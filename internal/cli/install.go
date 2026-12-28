@@ -45,6 +45,10 @@ for iptables and the directories. Run it again after an update of multibird.`,
 			if err := system.Service.Install(cmd.Context(), path); err != nil {
 				return err
 			}
+			// Profiles that run from before this install have no guard yet.
+			if err := m.EnsureGuard(cmd.Context()); err != nil {
+				return err
+			}
 			_, err = fmt.Fprintln(a.stdout, "Installed. Add a profile with: multibird add <name>")
 			return err
 		},

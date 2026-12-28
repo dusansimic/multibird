@@ -124,6 +124,14 @@ func (a *app) printUp(res lifecycle.UpResult, failed bool) error {
 		return nil
 	}
 	name := res.Profile.Name
+	for _, r := range res.GuardSkipped {
+		if _, err := fmt.Fprintf(a.stdout, `%s: the guard skips the route %s: %s
+       The guard uses it again when the collision is gone. To skip it always:
+       multibird up %s --skip-route %s
+`, name, printable(r.ID), printable(r.Reason), name, printable(r.ID)); err != nil {
+			return err
+		}
+	}
 	if res.Changed {
 		_, err := fmt.Fprintf(a.stdout, "%s: runs already, the changes are applied\n", name)
 		return err

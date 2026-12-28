@@ -72,6 +72,7 @@ func (d *Doctor) Run(ctx context.Context) []Result {
 
 	f, results := d.facts(ctx)
 	out = append(out, results...)
+	out = append(out, d.guard(ctx, f)...)
 	out = append(out, d.ports(f)...)
 	out = append(out, d.normalService(f)...)
 	out = append(out, d.leftovers(ctx, f)...)
@@ -270,6 +271,45 @@ func (d *Doctor) key(name string) string {
 
 func isRunning(s platform.UnitState) bool {
 	return s.Active == platform.StateActive || s.Active == platform.StateActivating
+}
+
+// guard checks that the guard runs while a profile runs, and that it can read
+// its memory.
+func (d *Doctor) guard(ctx context.Context, f facts) []Result {
+	const check = "guard"
+	var out []Result
+	for _, p := range f.profiles {
+		if _, err := d.Store.GuardMemory(p.Name); err != nil {
+			out = append(out, Result{Check: check, Status: Warn, Summary: err.Error(), Fix: "look at the routes with multibird status " + p.Name})
+		}
+		damaged := d.Paths.GuardMemory(p.Name) + ".damaged"
+		if _, err := os.Stat(damaged); err == nil {
+			out = append(out, Result{
+				Check: check, Status: Warn,
+				Summary: "the guard could not read its memory of profile " + p.Name + ", which is now at " + damaged,
+				Fix: fmt.Sprintf("use skipped routes again with sudo multibird up %s --use-route <id>, then sudo rm %s",
+					p.Name, damaged),
+			})
+		}
+	}
+
+	state, err := d.Service.GuardState(ctx)
+	if err != nil {
+		return append(out, cannot(check, err)...)
+	}
+	switch {
+	case len(f.runs) > 0 && !isRunning(state):
+		out = append(out, Result{
+			Check: check, Status: Warn,
+			Summary: "profiles run, but the guard does not: a route that collides later stays",
+			Fix:     "sudo systemctl start multibird-guard, then look at journalctl -u multibird-guard",
+		})
+	case len(out) == 0 && isRunning(state):
+		out = append(out, Result{Check: check, Status: OK, Summary: "the guard watches the running profiles"})
+	case len(out) == 0:
+		out = append(out, Result{Check: check, Status: OK, Summary: "no profile runs, so the guard does not run"})
+	}
+	return out
 }
 
 func (d *Doctor) ports(f facts) []Result {

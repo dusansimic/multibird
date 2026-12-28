@@ -26,7 +26,7 @@ func TestRenderUnit(t *testing.T) {
 	want := `[Unit]
 Description=NetBird profile %i (multibird)
 After=network-online.target systemd-resolved.service
-Wants=network-online.target
+Wants=network-online.target multibird-guard.service
 [Service]
 ExecCondition=/usr/local/bin/multibird gate %i
 ExecStart=/usr/bin/netbird service run --log-file console --log-level info \
@@ -66,6 +66,27 @@ WantedBy=multi-user.target`
 		if strings.Contains(probe, part) {
 			t.Errorf("probe unit has %q, want none", part)
 		}
+	}
+}
+
+// The guard runs only while a profile runs, and stopping it must not remove the
+// files of the profiles.
+func TestRenderGuardUnit(t *testing.T) {
+	data, err := renderUnit(NewPaths(""), guardUnitName, "/usr/bin/netbird")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"ExecStart=/usr/local/bin/multibird guard", "StopWhenUnneeded=yes",
+		"Restart=on-failure", "RuntimeDirectoryPreserve=yes",
+	} {
+		if !strings.Contains(string(data), "\n"+line+"\n") {
+			t.Errorf("guard unit has no line %q", line)
+		}
+	}
+	// Without [Install], it cannot start by itself at boot.
+	if strings.Contains(string(data), "[Install]") {
+		t.Error("the guard unit has an [Install] section")
 	}
 }
 

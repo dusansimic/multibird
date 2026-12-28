@@ -164,6 +164,11 @@ func stoppedText(c Claim) string {
 	return ""
 }
 
+// Reason is one line about a collision: what overlaps what.
+func (f Finding) Reason() string {
+	return fmt.Sprintf("%s collides with %s (%s)", prefixText(f.Candidate), prefixText(f.Host), describe(f.Host))
+}
+
 // hostText is the second line of a finding: the host claim and what occurs.
 func hostText(f Finding) string {
 	var notes []string

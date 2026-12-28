@@ -68,6 +68,10 @@ func (s *Store) PurgeState(profile string) (err error) {
 	if _, err := s.HasState(profile); err != nil {
 		return err
 	}
+	// The routes that the guard removed are a choice in the state.
+	if err := s.RemoveGuardMemory(profile); err != nil {
+		return err
+	}
 	// Root keeps every step inside of the directory, also if a part of the path
 	// changes in the meantime.
 	root, err := os.OpenRoot(s.paths.ProfilesDir())

@@ -69,6 +69,11 @@ jobs:
       - run: mise run cross
 
   e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: e2e (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -81,7 +86,10 @@ jobs:
       # Rootless containers cannot load kernel modules.
       - name: Load kernel modules
         run: sudo modprobe -a wireguard tun dummy
-      - run: mise run e2e
+      # Each runner has its own lab.
+      - run: mise run "e2e:$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
       - name: Show the logs of the lab
         if: failure()
         run: |

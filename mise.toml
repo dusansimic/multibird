@@ -91,4 +91,4 @@ description = "Run the second half of the end-to-end tests"
 run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/... -skip '{{ vars.e2e_shard1 }}'"
 
 [vars]
-e2e_shard1 = "^(TestTwoProfiles|TestWithTheStockService|TestImportAndRemove|TestDoctorFindsAFirewallThatDrops|TestRouteEqualToLAN|TestBootWithACollision|TestConcurrentStartOfCollidingUnits|TestInterruptAndMissingLogin)$"
+e2e_shard1 = "^(TestTwoProfiles|TestWithTheStockService|TestImportAndRemove|TestDoctorFindsAFirewallThatDrops|TestRouteEqualToLAN|TestBootWithACollision|TestConcurrentStartOfCollidingUnits|TestInterruptAndMissingLogin|TestGuardAfterAChangeOfTheNetwork)$"

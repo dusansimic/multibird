@@ -62,6 +62,10 @@ type world struct {
 	normal platform.UnitState
 	// leftovers are what a daemon that was killed left on the host.
 	leftovers []platform.Leftover
+	// silent has the daemons that do not answer.
+	silent map[string]bool
+	// guardStopped means that the user stopped the guard.
+	guardStopped bool
 	// lockBusy means that another process holds the lock and keeps it.
 	lockBusy bool
 }
@@ -76,6 +80,7 @@ func newWorld(t *testing.T) *world {
 			"b": {overlay: "100.72.0.5/16", routes: []netbird.Network{{ID: "lan-b", Range: "192.168.72.0/24", Selected: true}}},
 		},
 		units:    map[platform.Unit]platform.ActiveState{},
+		silent:   map[string]bool{},
 		loggedIn: map[string]bool{},
 		startErr: map[platform.Unit]error{},
 		owners:   map[string]int{},
@@ -198,6 +203,23 @@ func (w *world) SetEnabled(_ context.Context, profile string, enabled bool) erro
 	return nil
 }
 
+func (w *world) StartGuard(context.Context) error {
+	w.record("start guard")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.guardStopped = false
+	return nil
+}
+
+func (w *world) GuardState(context.Context) (platform.UnitState, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.guardStopped {
+		return platform.UnitState{Active: platform.StateInactive}, nil
+	}
+	return platform.UnitState{Active: platform.StateActive}, nil
+}
+
 func (w *world) Instances(context.Context) ([]string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -293,6 +315,14 @@ func (w *world) Claims(_ context.Context, exclude []string) ([]collision.Claim, 
 		claims = append(claims, collision.Claim{
 			Prefix: netip.MustParsePrefix(n.overlay).Masked(), Kind: collision.KindOverlay, Interface: iface,
 		})
+		// NetBird installs its routes in the table of the host.
+		w.mu.Lock()
+		for _, r := range n.routes {
+			if p, err := netip.ParsePrefix(r.Range); err == nil && r.Selected {
+				claims = append(claims, collision.Claim{Prefix: p, Kind: collision.KindRoute, Interface: iface, Label: "route"})
+			}
+		}
+		w.mu.Unlock()
 	}
 	return claims, nil
 }
@@ -338,6 +368,9 @@ type daemon struct {
 
 func (d daemon) Status(context.Context) (netbird.Status, error) {
 	w := d.w
+	if w.silent[d.profile] {
+		return netbird.Status{}, errors.New("no answer")
+	}
 	if w.state(platform.Unit{Profile: d.profile}) != platform.StateActive &&
 		w.state(platform.Unit{Profile: d.profile, Probe: true}) != platform.StateActive {
 		return netbird.Status{}, errors.New("no socket")
@@ -361,6 +394,9 @@ func (d daemon) Status(context.Context) (netbird.Status, error) {
 }
 
 func (d daemon) Networks(context.Context) ([]netbird.Network, error) {
+	if d.w.silent[d.profile] {
+		return nil, errors.New("no answer")
+	}
 	d.w.mu.Lock()
 	defer d.w.mu.Unlock()
 	return slices.Clone(d.w.networks[d.profile].routes), nil

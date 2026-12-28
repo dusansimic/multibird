@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+
+	"github.com/dusansimic/multibird/internal/lifecycle"
 )
 
 // gateCommand is the ExecCondition of a unit. An exit code from 1 to 254 makes
@@ -42,6 +44,23 @@ func (a *app) releaseCommand() *cobra.Command {
 				return err
 			}
 			return m.Release(args[0])
+		},
+	}
+}
+
+// guardCommand is the service that watches the routes of the running profiles.
+func (a *app) guardCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:    "guard",
+		Short:  "Watch the running profiles for routes that collide",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			m, _, err := a.manager()
+			if err != nil {
+				return err
+			}
+			return m.NewGuard(lifecycle.SystemClock{}).Run(cmd.Context())
 		},
 	}
 }

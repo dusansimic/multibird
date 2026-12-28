@@ -152,6 +152,7 @@ func (h multibirdHost) assertGone() {
 		{ iptables -S; ip6tables -S; } | grep wt-
 		find /etc/systemd /run/multibird /usr/local/libexec/multibird -name '*multibird*' 2>/dev/null
 		systemctl list-units --all --plain --no-legend 'multibird*'
+		pgrep -af 'multibird guard$'
 		true
 	`)
 	if out != "" {

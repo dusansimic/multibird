@@ -58,6 +58,11 @@ type Service interface {
 	// manager knows, or one that starts at boot. Some can be unknown to the
 	// registry.
 	Instances(ctx context.Context) ([]string, error)
+	// StartGuard starts the guard, which runs while a profile runs. The units
+	// of the profiles start it too, so this only brings back one that was
+	// stopped.
+	StartGuard(ctx context.Context) error
+	GuardState(ctx context.Context) (UnitState, error)
 }
 
 // HostNet reads the networks of the host.

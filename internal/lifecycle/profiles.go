@@ -102,6 +102,12 @@ func (m *Manager) Add(ctx context.Context, name string, o AddOptions) (registry.
 		}
 	}
 
+	// A new identity has no routes that the guard removed.
+	if !old {
+		if err := m.Store.RemoveGuardMemory(name); err != nil {
+			return p, err
+		}
+	}
 	if err := m.makeStateDir(name); err != nil {
 		return p, err
 	}

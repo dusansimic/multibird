@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/dusansimic/multibird/internal/netbird"
 	"github.com/dusansimic/multibird/internal/platform"
@@ -36,6 +38,10 @@ type ProfileStatus struct {
 	FQDN          string        `json:"fqdn,omitempty"`
 	Peers         *PeerCount    `json:"peers,omitempty"`
 	Routes        []RouteStatus `json:"routes,omitempty"`
+	// GuardSkipped are the routes that the guard removed, because they collide.
+	GuardSkipped []SkippedRoute `json:"guardSkipped,omitempty"`
+	// Alerts are collisions that the guard found and cannot solve.
+	Alerts []string `json:"alerts,omitempty"`
 	// Reason tells why the start gate did not permit the last start.
 	Reason string `json:"reason,omitempty"`
 	// Note tells why some details are not known.
@@ -54,6 +60,16 @@ type RouteStatus struct {
 	Range    string   `json:"range,omitempty"`
 	Domains  []string `json:"domains,omitempty"`
 	Selected bool     `json:"selected"`
+	// SkippedByGuard is true if the guard removed the route.
+	SkippedByGuard bool `json:"skippedByGuard,omitempty"`
+}
+
+// SkippedRoute is a route that the guard removed from a profile.
+type SkippedRoute struct {
+	ID       string    `json:"id"`
+	Networks []string  `json:"networks"`
+	Reason   string    `json:"reason"`
+	Since    time.Time `json:"since"`
 }
 
 const needRoot = "details need root: use sudo"
@@ -71,6 +87,27 @@ func (m *Manager) Status(ctx context.Context, name string) (ProfileStatus, error
 		return s, err
 	}
 	s.Enabled = state.Enabled
+
+	// Every user can read the memory of the guard and the claims.
+	memory, err := m.Store.GuardMemory(name)
+	if err != nil {
+		s.Note = err.Error()
+	}
+	for _, r := range memory.Removed() {
+		skipped := SkippedRoute{ID: r.ID, Reason: r.Reason, Since: r.Since}
+		for _, n := range r.Networks {
+			skipped.Networks = append(skipped.Networks, n.String())
+		}
+		s.GuardSkipped = append(s.GuardSkipped, skipped)
+	}
+	if running(state) {
+		// Without a claim, there are no alerts.
+		claim, err := m.Store.Claim(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			s.Note = err.Error()
+		}
+		s.Alerts = claim.Alerts
+	}
 
 	rejection, err := m.Store.Rejection(name)
 	switch {
@@ -148,6 +185,15 @@ func (m *Manager) daemonStatus(ctx context.Context, s *ProfileStatus) {
 		r := RouteStatus{ID: n.ID, Range: n.Range, Domains: n.Domains, Selected: n.Selected}
 		if len(r.Domains) > 0 {
 			r.Range = ""
+		}
+		i := slices.IndexFunc(s.GuardSkipped, func(g SkippedRoute) bool { return g.ID == n.ID })
+		switch {
+		case i < 0:
+		// The user uses it again, and the guard did not see it yet.
+		case n.Selected:
+			s.GuardSkipped = slices.Delete(s.GuardSkipped, i, i+1)
+		default:
+			r.SkippedByGuard = true
 		}
 		s.Routes = append(s.Routes, r)
 	}

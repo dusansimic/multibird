@@ -27,6 +27,15 @@ type computer struct {
 	chains    []platform.FilterChain
 	leftovers []platform.Leftover
 	ports     map[int]bool
+	// guardStopped is true if the guard does not run beside a running profile.
+	guardStopped bool
+}
+
+func (c *computer) GuardState(context.Context) (platform.UnitState, error) {
+	if len(c.running) == 0 || c.guardStopped {
+		return platform.UnitState{Active: platform.StateInactive}, nil
+	}
+	return platform.UnitState{Active: platform.StateActive}, nil
 }
 
 func (c *computer) State(_ context.Context, u platform.Unit) (platform.UnitState, error) {
@@ -119,7 +128,7 @@ func TestHealthy(t *testing.T) {
 		}
 		checks = append(checks, r.Check)
 	}
-	if want := []string{"netbird", "dns", "install", "profiles", "ports", "normal", "leftovers", "firewall"}; !slices.Equal(checks, want) {
+	if want := []string{"netbird", "dns", "install", "profiles", "guard", "ports", "normal", "leftovers", "firewall"}; !slices.Equal(checks, want) {
 		t.Errorf("checks = %v, want %v", checks, want)
 	}
 	if Failed(results) {
@@ -164,6 +173,12 @@ func TestProblems(t *testing.T) {
 		{"unit of an unknown profile", func(_ *testing.T, c *computer, _ *Doctor) {
 			c.instances = []string{"a", "gone"}
 		}, "profiles", Warn, "unknown profile gone"},
+		{"guard does not run", func(_ *testing.T, c *computer, _ *Doctor) {
+			c.running["a"], c.guardStopped = true, true
+		}, "guard", Warn, "the guard does not"},
+		{"damaged memory of the guard", func(t *testing.T, _ *computer, d *Doctor) {
+			write(t, d.Paths.GuardMemory("a")+".damaged", "{")
+		}, "guard", Warn, "could not read its memory"},
 		{"port in use", func(_ *testing.T, c *computer, _ *Doctor) {
 			c.ports = map[int]bool{51831: true}
 		}, "ports", Warn, "port 51831 of profile b"},
