@@ -1,0 +1,77 @@
+package cli
+
+import (
+	"slices"
+
+	"github.com/spf13/cobra"
+
+	"github.com/dusansimic/multibird/internal/netbird"
+	"github.com/dusansimic/multibird/internal/platform"
+	"github.com/dusansimic/multibird/internal/registry"
+)
+
+// The shell calls these functions while the user types. They never use sudo,
+// read only what every user (or the owner of a profile) can read, and show
+// nothing after an error.
+
+type completion = func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective)
+
+// profiles completes profile names. With many, each argument is a profile.
+func (a *app) profiles(many bool) completion {
+	return func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		if !many && len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		reg, err := registry.New(platform.NewPaths(a.root)).Load()
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		names := slices.DeleteFunc(reg.Names(), func(name string) bool { return slices.Contains(args, name) })
+		return names, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+// skippableRoutes completes the routes that the profile used at its last
+// connection. Every user can read the snapshot.
+func (a *app) skippableRoutes(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+	if len(args) != 1 || registry.ValidateName(args[0]) != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	snapshot, err := registry.New(platform.NewPaths(a.root)).Snapshot(args[0])
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	var ids []string
+	for _, c := range snapshot.Claims {
+		if c.RouteID != "" {
+			ids = append(ids, c.RouteID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), cobra.ShellCompDirectiveNoFileComp
+}
+
+// skippedRoutes completes the routes that a profile does not use. Only its
+// daemon knows them, so the profile must run.
+func (a *app) skippedRoutes(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+	if len(args) != 1 || registry.ValidateName(args[0]) != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	networks, err := netbird.NewClient(platform.NewPaths(a.root).JSONSocket(args[0])).Networks(cmd.Context())
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	var ids []string
+	for _, n := range networks {
+		if !n.Selected {
+			ids = append(ids, printable(n.ID))
+		}
+	}
+	slices.Sort(ids)
+	return ids, cobra.ShellCompDirectiveNoFileComp
+}
+
+// noCompletion stops the shell from offering file names.
+func noCompletion(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return nil, cobra.ShellCompDirectiveNoFileComp
+}

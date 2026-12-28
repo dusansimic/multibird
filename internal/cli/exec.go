@@ -14,8 +14,22 @@ import (
 
 func (a *app) execCommand() *cobra.Command {
 	return &cobra.Command{
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			// After "--" the arguments are of netbird.
+			if cmd.ArgsLenAtDash() >= 0 {
+				return nil, cobra.ShellCompDirectiveDefault
+			}
+			return a.profiles(false)(cmd, args, toComplete)
+		},
 		Use:   "exec <name> -- <netbird arguments>",
 		Short: "Run a NetBird command against a profile",
+		Long: `Run a NetBird command against the daemon of a profile. Everything after "--" goes
+to netbird. The exit code is the one of netbird.
+
+multibird sets the daemon address and removes all NB_* and WT_* variables.
+
+multibird does not check what a NetBird command changes. To add or remove a
+route, use multibird up --use-route or --skip-route: they check for collisions.`,
 		Example: `  multibird exec work -- status -d
   multibird exec work -- networks list`,
 		Args: func(cmd *cobra.Command, args []string) error {

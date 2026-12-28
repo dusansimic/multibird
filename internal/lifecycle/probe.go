@@ -26,14 +26,27 @@ type Login struct {
 	Owner int
 }
 
+// selection changes which routed networks a profile uses.
+type selection struct {
+	skip, use []string
+}
+
+// probed is the result of a dry run.
+type probed struct {
+	claims []collision.Claim
+	// added are the networks that the profile did not use before this run, and
+	// uses now because of selection.use.
+	added []string
+}
+
 // probe does a dry run of a stopped profile: it connects a daemon without a
 // network interface, reads the networks of the profile and saves them as the
 // snapshot. It does not change the network of the host.
-func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, skip []string) (claims []collision.Claim, err error) {
+func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, choice selection) (res probed, err error) {
 	unit := platform.Unit{Profile: p.Name, Probe: true}
 	// A probe that an earlier command left behind has old settings.
 	if err := m.Service.Stop(ctx, unit); err != nil {
-		return nil, err
+		return res, err
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -41,44 +54,45 @@ func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, sk
 		err = errors.Join(err, m.Service.Stop(ctx, unit))
 	}()
 	if err := m.Service.Start(ctx, unit); err != nil {
-		return nil, err
+		return res, err
 	}
 	status, err := m.waitDaemon(ctx, unit)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	if err := m.connect(ctx, p, status, login); err != nil {
-		return nil, err
+		return res, err
 	}
 
 	r, err := m.stableReading(ctx, unit, m.Timing.StableTimeout)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	if login.Owner > 0 {
 		if err := m.NetBird.ClaimOwner(ctx, m.Paths.Socket(p.Name), login.Owner); err != nil {
 			m.logf("warning: profile %s: status needs root: %v", p.Name, err)
 		}
 	}
-	if claims, err = m.snapshot(ctx, p.Name, r); err != nil {
-		return nil, err
+	if res.claims, err = m.snapshot(ctx, p.Name, r); err != nil {
+		return res, err
 	}
-	if len(skip) == 0 {
-		return claims, nil
+	if len(choice.skip) == 0 && len(choice.use) == 0 {
+		return res, nil
 	}
 
-	if err := m.deselect(ctx, p.Name, r, skip); err != nil {
-		return nil, err
+	added := notSelected(r.networks, choice.use)
+	if err := m.apply(ctx, p.Name, r, choice); err != nil {
+		return res, err
 	}
+	res.added = added
 	if r, err = m.stableReading(ctx, unit, m.Timing.StableTimeout); err != nil {
-		return nil, err
+		return res, err
 	}
-	for _, n := range r.networks {
-		if n.Selected && slices.Contains(skip, n.ID) {
-			return nil, fmt.Errorf("profile %s: the daemon still selects the network %q", p.Name, n.ID)
-		}
+	if err := checkSelection(p.Name, r.networks, choice); err != nil {
+		return res, err
 	}
-	return m.snapshot(ctx, p.Name, r)
+	res.claims, err = m.snapshot(ctx, p.Name, r)
+	return res, err
 }
 
 // connect runs "netbird up" and keeps the setup key only until it worked.
@@ -156,6 +170,9 @@ func (m *Manager) connect(ctx context.Context, p registry.Profile, status netbir
 		}
 	}
 
+	if err := m.Store.MarkLoggedIn(p.Name); err != nil {
+		return err
+	}
 	if keyFile != "" {
 		if err := os.Remove(keyFile); err != nil {
 			return fmt.Errorf("remove the used setup key: %w", err)
@@ -175,17 +192,50 @@ func (m *Manager) snapshot(ctx context.Context, profile string, r reading) ([]co
 	return claims, nil
 }
 
-// deselect removes routes from the profile. NetBird keeps this.
-func (m *Manager) deselect(ctx context.Context, profile string, r reading, ids []string) error {
+// apply changes the routes that the profile uses. NetBird keeps this.
+func (m *Manager) apply(ctx context.Context, profile string, r reading, choice selection) error {
 	var known []string
 	for _, n := range r.networks {
 		known = append(known, n.ID)
 	}
 	slices.Sort(known)
-	for _, id := range ids {
+	for _, id := range slices.Concat(choice.skip, choice.use) {
 		if !slices.Contains(known, id) {
 			return fmt.Errorf("profile %s has no network %q, it has: %s", profile, id, strings.Join(known, ", "))
 		}
 	}
-	return m.Daemon(profile).DeselectNetworks(ctx, ids)
+	d := m.Daemon(profile)
+	if len(choice.skip) > 0 {
+		if err := d.DeselectNetworks(ctx, choice.skip); err != nil {
+			return err
+		}
+	}
+	if len(choice.use) > 0 {
+		return d.SelectNetworks(ctx, choice.use)
+	}
+	return nil
+}
+
+// notSelected returns the networks of ids that the profile does not use.
+func notSelected(networks []netbird.Network, ids []string) []string {
+	var out []string
+	for _, n := range networks {
+		if !n.Selected && slices.Contains(ids, n.ID) {
+			out = append(out, n.ID)
+		}
+	}
+	return out
+}
+
+// checkSelection fails if the daemon did not do the change.
+func checkSelection(profile string, networks []netbird.Network, choice selection) error {
+	for _, n := range networks {
+		if n.Selected && slices.Contains(choice.skip, n.ID) {
+			return fmt.Errorf("profile %s: the daemon still selects the network %q", profile, n.ID)
+		}
+		if !n.Selected && slices.Contains(choice.use, n.ID) {
+			return fmt.Errorf("profile %s: the daemon does not select the network %q", profile, n.ID)
+		}
+	}
+	return nil
 }

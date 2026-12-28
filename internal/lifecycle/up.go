@@ -19,8 +19,11 @@ import (
 // UpOptions are the choices of one start.
 type UpOptions struct {
 	Login
-	// SkipRoutes are network IDs that the profile must not use.
-	SkipRoutes []string
+	// SkipRoutes are network IDs that the profile must not use, and UseRoutes
+	// are IDs that it must use again.
+	SkipRoutes, UseRoutes []string
+	// Enable makes the profile start at boot, after a successful start.
+	Enable bool
 	// AllowOverlaps are accepted collisions. A successful start keeps them.
 	AllowOverlaps []netip.Prefix
 	// Strict blocks a route that has a smaller host subnet in it.
@@ -32,16 +35,28 @@ type UpResult struct {
 	Profile registry.Profile
 	// Report is the result of the check. It is nil if there was no check.
 	Report *collision.Report
-	// AlreadyRunning is true if the profile ran and Up changed nothing.
+	// AlreadyRunning is true if the profile ran and Up did not start it.
 	AlreadyRunning bool
+	// Changed is true if Up changed the routes of a profile that ran.
+	Changed bool
 	// Status is the state of the daemon of a profile that runs.
 	Status netbird.Status
 }
 
 // Up starts a profile: a dry run, the check, and then the start. A profile with
 // a collision does not start, and the network of the host does not change. After
-// a failure, nothing that this call started runs.
-func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (res UpResult, err error) {
+// a failure, nothing that this call started runs. A profile that runs already
+// only gets the changes of its routes.
+func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (UpResult, error) {
+	res, err := m.up(ctx, name, o)
+	// A failure here does not stop the profile.
+	if err == nil && o.Enable {
+		err = m.Enable(ctx, name)
+	}
+	return res, err
+}
+
+func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResult, err error) {
 	l := &lock{m: m}
 	if err := l.acquire(ctx); err != nil {
 		return res, err
@@ -63,6 +78,9 @@ func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (res UpResul
 		status, keep, err := m.runningStatus(ctx, unit, o.Terminal)
 		if err != nil || keep {
 			res.AlreadyRunning, res.Status = keep, status
+			if err == nil && len(o.SkipRoutes)+len(o.UseRoutes)+len(o.AllowOverlaps) > 0 {
+				err = m.reselect(ctx, reg, p, o, &res)
+			}
 			return res, err
 		}
 		m.logf("profile %s runs, but its status is %q: stopping it for a new check", name, status.Status)
@@ -71,13 +89,36 @@ func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (res UpResul
 		}
 	}
 
+	if state.Active == platform.StateInactive {
+		if err := m.interfaceIsFree(ctx, p); err != nil {
+			return res, err
+		}
+	}
+
 	if err := m.checkHost(ctx); err != nil {
 		return res, err
 	}
-	claims, err := m.probe(ctx, p, o.Login, o.SkipRoutes)
+	dry, err := m.probe(ctx, p, o.Login, selection{skip: o.SkipRoutes, use: o.UseRoutes})
+	// A failed start must not leave a route selected: the next start, also at
+	// boot, would have it.
+	defer func() {
+		if err == nil || len(dry.added) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		if lockErr := l.acquire(ctx); lockErr != nil {
+			err = errors.Join(err, lockErr)
+			return
+		}
+		if _, restoreErr := m.probe(ctx, p, o.Login, selection{skip: dry.added}); restoreErr != nil {
+			err = errors.Join(err, fmt.Errorf("profile %s still uses the networks %s: %w", name, strings.Join(dry.added, ", "), restoreErr))
+		}
+	}()
 	if err != nil {
 		return res, err
 	}
+	claims := dry.claims
 	others, err := m.otherClaims(reg, name)
 	if err != nil {
 		return res, err
@@ -174,6 +215,109 @@ func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (res UpResul
 	}
 	networks := registry.NewNetworks(name, live)
 	return res, errors.Join(m.Store.SaveClaim(networks), m.Store.SaveSnapshot(networks))
+}
+
+// reselect changes the routes of a profile that runs. A route that the profile
+// uses again is checked before the daemon installs it.
+func (m *Manager) reselect(ctx context.Context, reg *registry.Registry, p registry.Profile, o UpOptions, res *UpResult) error {
+	choice := selection{skip: o.SkipRoutes, use: o.UseRoutes}
+	unit := platform.Unit{Profile: p.Name}
+	r, err := m.stableReading(ctx, unit, m.Timing.ConnectTimeout)
+	if err != nil {
+		return err
+	}
+	others, err := m.otherClaims(reg, p.Name)
+	if err != nil {
+		return err
+	}
+	options := collision.Options{Strict: o.Strict, AllowOverlaps: o.AllowOverlaps}
+	// blockedUse reports whether a route that comes back collides. Other
+	// routes are already installed, and --skip-route must work for them.
+	blockedUse := func(r reading) (bool, error) {
+		claims, err := m.claims(ctx, p.Name, r)
+		if err != nil {
+			return false, err
+		}
+		report, err := m.compare(ctx, p, claims, others, options)
+		if err != nil {
+			return false, err
+		}
+		found := slices.ContainsFunc(report.Findings, func(f collision.Finding) bool {
+			return f.Severity == collision.Block && slices.Contains(choice.use, f.Candidate.RouteID)
+		})
+		if found {
+			res.Report = &report
+		}
+		return found, nil
+	}
+
+	wanted := reading{status: r.status, networks: slices.Clone(r.networks)}
+	for i, n := range wanted.networks {
+		if slices.Contains(choice.use, n.ID) {
+			wanted.networks[i].Selected = true
+		}
+		if slices.Contains(choice.skip, n.ID) {
+			wanted.networks[i].Selected = false
+		}
+	}
+	notChanged := fmt.Errorf("profile %s: %w: the routes of the profile are not changed", p.Name, ErrCollision)
+	if found, err := blockedUse(wanted); err != nil {
+		return err
+	} else if found {
+		return notChanged
+	}
+
+	added := notSelected(r.networks, choice.use)
+	if err := m.apply(ctx, p.Name, r, choice); err != nil {
+		return err
+	}
+	if r, err = m.stableReading(ctx, unit, m.Timing.ConnectTimeout); err != nil {
+		return err
+	}
+	if err := checkSelection(p.Name, r.networks, choice); err != nil {
+		return err
+	}
+	// The addresses of a domain are known only after the route is selected.
+	if found, err := blockedUse(r); err != nil {
+		return err
+	} else if found {
+		if err := m.Daemon(p.Name).DeselectNetworks(ctx, added); err != nil {
+			return errors.Join(notChanged, err)
+		}
+		return notChanged
+	}
+
+	allowed := appendNew(p.AllowOverlaps, o.AllowOverlaps)
+	overlapsChanged := len(allowed) != len(p.AllowOverlaps)
+	if overlapsChanged {
+		p.AllowOverlaps = allowed
+		if err := reg.Set(p); err != nil {
+			return err
+		}
+		if err := m.Store.Save(reg); err != nil {
+			return err
+		}
+	}
+	claims, err := m.claims(ctx, p.Name, r)
+	if err != nil {
+		return err
+	}
+	res.Changed = overlapsChanged || len(choice.skip)+len(choice.use) > 0
+	networks := registry.NewNetworks(p.Name, claims)
+	return errors.Join(m.Store.SaveClaim(networks), m.Store.SaveSnapshot(networks))
+}
+
+// interfaceIsFree fails if the interface of a stopped profile exists. It can
+// belong to another NetBird setup of the user, which the new daemon would break.
+func (m *Manager) interfaceIsFree(ctx context.Context, p registry.Profile) error {
+	host, err := m.HostNet.Claims(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("read the networks of the host: %w", err)
+	}
+	if slices.ContainsFunc(host, func(h collision.Claim) bool { return h.Interface == p.Interface() }) {
+		return fmt.Errorf("profile %s: the interface %s exists already, and multibird did not start it. Stop the program that uses it, or use another profile name (sudo multibird doctor shows more)", p.Name, p.Interface())
+	}
+	return nil
 }
 
 // runningStatus reads the status of a unit that runs. keep is true if it

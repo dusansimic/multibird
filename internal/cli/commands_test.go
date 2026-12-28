@@ -38,6 +38,13 @@ func TestRootCommandsRunThroughSudo(t *testing.T) {
 		{"up", "work", "--skip-route", "x", "--allow-overlap", "10.0.0.0/8", "--strict"},
 		{"down", "work"},
 		{"check", "--json"},
+		{"up", "work", "--use-route", "x", "--enable"},
+		{"down", "work", "--disable"},
+		{"import", "0123abcd", "--as", "home"},
+		{"set", "work", "--setup-key-file", "key"},
+		{"remove", "work", "--purge", "--yes"},
+		{"doctor", "--json"},
+		{"uninstall", "--stop", "--purge", "--yes"},
 	} {
 		a, stderr, sudo := testApp(t)
 		if code := a.execute(t.Context(), "v", args); code != 0 {
@@ -81,6 +88,16 @@ func TestWrongUse(t *testing.T) {
 		{"list", "a"},
 		{"gate"},
 		{"--nope"},
+		{"up", "a", "--skip-route", "x", "--use-route", "x"},
+		{"up", "a", "b", "--use-route", "x"},
+		{"import"},
+		{"import", "x", "--as", "Work"},
+		{"set", "work"},
+		{"set", "work", "--management-url", "example.com"},
+		{"remove"},
+		{"remove", "../x"},
+		{"doctor", "work"},
+		{"uninstall", "work"},
 	} {
 		a, stderr, sudo := testApp(t)
 		if code := a.execute(t.Context(), "v", args); code != 2 {

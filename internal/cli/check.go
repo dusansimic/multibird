@@ -29,7 +29,9 @@ func (a *app) checkCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "check [name]...",
 		Short: "Check for collisions without a start",
-		Long:  "Check for collisions without a start. Without a name, check all profiles against each other.",
+		Long: `Check for collisions without a start. Without a name, check all profiles against
+each other. A stopped profile gets a dry run, which changes nothing on this
+computer. The exit code is 3 if there is a collision.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			m, _, err := a.manager()
 			if err != nil {
@@ -44,6 +46,7 @@ func (a *app) checkCommand() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "write the result as JSON")
 	cmd.Flags().BoolVar(&strict, "strict", false, "block a route that has a smaller host network in it")
+	cmd.ValidArgsFunction = a.profiles(true)
 	return needsRoot(cmd)
 }
 

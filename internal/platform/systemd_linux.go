@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/template"
@@ -35,44 +36,83 @@ type systemd struct {
 	paths Paths
 }
 
-// Install implements Service.
-func (s systemd) Install(ctx context.Context, netbird string) error {
-	if err := mkdirPublic(s.paths.EmptyDir()); err != nil {
+// installedFile is one file that Install writes.
+type installedFile struct {
+	path string
+	data []byte
+	mode fs.FileMode
+}
+
+// dirs are the directories that Install makes, apart from the unit directory.
+func (s systemd) dirs() []string {
+	return []string{s.paths.EmptyDir(), s.paths.WrapperDir()}
+}
+
+// wrapperFiles are the wrappers for iptables and ip6tables.
+func wrapperFiles(paths Paths) ([]installedFile, error) {
+	var files []installedFile
+	for _, name := range wrapped {
+		data, err := renderWrapper(paths, name)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, installedFile{filepath.Join(paths.WrapperDir(), name), data, 0o755})
+	}
+	return files, nil
+}
+
+func write(files []installedFile) error {
+	for _, f := range files {
+		if err := replaceFile(f.path, f.data, f.mode); err != nil {
+			return fmt.Errorf("install %s: %w", f.path, err)
+		}
+	}
+	return nil
+}
+
+func installWrappers(paths Paths) error {
+	files, err := wrapperFiles(paths)
+	if err != nil {
 		return err
 	}
-	if err := installWrappers(s.paths); err != nil {
+	if err := mkdirPublic(paths.WrapperDir()); err != nil {
 		return err
 	}
-	if err := mkdirPublic(s.paths.UnitDir()); err != nil {
-		return err
+	return write(files)
+}
+
+// files are the wrappers and the units.
+func (s systemd) files(netbird string) ([]installedFile, error) {
+	files, err := wrapperFiles(s.paths)
+	if err != nil {
+		return nil, err
 	}
 	for _, name := range []string{unitName, probeUnitName} {
 		data, err := renderUnit(s.paths, name, netbird)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := replaceFile(filepath.Join(s.paths.UnitDir(), name), data, 0o644); err != nil {
-			return fmt.Errorf("install %s: %w", name, err)
-		}
+		files = append(files, installedFile{filepath.Join(s.paths.UnitDir(), name), data, 0o644})
 	}
-	_, err := systemctl(ctx, "daemon-reload")
-	return err
+	return files, nil
 }
 
-func installWrappers(paths Paths) error {
-	if err := mkdirPublic(paths.WrapperDir()); err != nil {
+// Install implements Service.
+func (s systemd) Install(ctx context.Context, netbird string) error {
+	files, err := s.files(netbird)
+	if err != nil {
 		return err
 	}
-	for _, name := range wrapped {
-		data, err := renderWrapper(paths, name)
-		if err != nil {
+	for _, dir := range append(s.dirs(), s.paths.UnitDir()) {
+		if err := mkdirPublic(dir); err != nil {
 			return err
 		}
-		if err := replaceFile(filepath.Join(paths.WrapperDir(), name), data, 0o755); err != nil {
-			return fmt.Errorf("install the wrapper for %s: %w", name, err)
-		}
 	}
-	return nil
+	if err := write(files); err != nil {
+		return err
+	}
+	_, err = systemctl(ctx, "daemon-reload")
+	return err
 }
 
 // renderWrapper makes the wrapper for one program.
@@ -129,8 +169,13 @@ func (s systemd) Uninstall(ctx context.Context) error {
 			return fmt.Errorf("remove %s: %w", path, err)
 		}
 	}
-	_, err := systemctl(ctx, "daemon-reload")
-	return err
+	if _, err := systemctl(ctx, "daemon-reload"); err != nil {
+		return err
+	}
+	// systemd keeps a failed instance in its list after the unit file is gone.
+	// The command fails if there is none.
+	_, _ = systemctl(ctx, "reset-failed", "multibird@*.service", "multibird-probe@*.service")
+	return nil
 }
 
 func instance(unit Unit) string {
@@ -195,6 +240,42 @@ func (s systemd) SetEnabled(ctx context.Context, profile string, enabled bool) e
 	}
 	_, err := systemctl(ctx, verb, instance(Unit{Profile: profile}))
 	return err
+}
+
+// Instances implements Service.
+func (s systemd) Instances(ctx context.Context) ([]string, error) {
+	out, err := systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "multibird@*.service", "multibird-probe@*.service")
+	if err != nil {
+		return nil, err
+	}
+	var units []string
+	for line := range strings.Lines(out) {
+		if fields := strings.Fields(line); len(fields) > 0 {
+			units = append(units, fields[0])
+		}
+	}
+	links, err := os.ReadDir(s.paths.WantsDir())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("list the units that start at boot: %w", err)
+	}
+	for _, link := range links {
+		units = append(units, link.Name())
+	}
+	return instanceNames(units), nil
+}
+
+// instanceNames returns the profiles of the unit names of multibird.
+func instanceNames(units []string) []string {
+	var names []string
+	for _, unit := range units {
+		prefix, rest, ok := strings.Cut(unit, "@")
+		name, isService := strings.CutSuffix(rest, ".service")
+		if ok && isService && name != "" && (prefix == "multibird" || prefix == "multibird-probe") {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // systemctl runs one systemctl command and returns its standard output.

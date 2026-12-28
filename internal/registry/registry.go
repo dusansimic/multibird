@@ -113,6 +113,16 @@ func (r *Registry) Add(name, managementURL string) (Profile, error) {
 	return p, nil
 }
 
+// Remove removes the profile with this name.
+func (r *Registry) Remove(name string) error {
+	i := slices.IndexFunc(r.Profiles, func(p Profile) bool { return p.Name == name })
+	if i < 0 {
+		return fmt.Errorf("%w %q", ErrNotFound, name)
+	}
+	r.Profiles = slices.Delete(r.Profiles, i, i+1)
+	return nil
+}
+
 // Set replaces the profile with the same name.
 func (r *Registry) Set(p Profile) error {
 	for i := range r.Profiles {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"slices"
@@ -53,6 +54,16 @@ type world struct {
 	onStart                     func(unit platform.Unit)
 	onStatus                    func(profile string, s *netbird.Status)
 	noInterface                 bool
+
+	// enabled are the profiles whose unit starts at boot.
+	enabled map[string]bool
+	// normal is the state of the NetBird service that multibird does not
+	// manage.
+	normal platform.UnitState
+	// leftovers are what a daemon that was killed left on the host.
+	leftovers []platform.Leftover
+	// lockBusy means that another process holds the lock and keeps it.
+	lockBusy bool
 }
 
 func newWorld(t *testing.T) *world {
@@ -68,13 +79,14 @@ func newWorld(t *testing.T) *world {
 		loggedIn: map[string]bool{},
 		startErr: map[platform.Unit]error{},
 		owners:   map[string]int{},
+		enabled:  map[string]bool{},
 		host: []collision.Claim{{
 			Prefix: netip.MustParsePrefix("10.1.2.0/24"), Kind: collision.KindInterface, Interface: "eth0", Label: "local LAN",
 		}},
 	}
 	store := registry.New(paths)
 	w.m = &Manager{
-		Paths: paths, Store: store, Service: w, HostNet: w, DNS: w, NetBird: w,
+		Paths: paths, Store: store, Service: w, HostNet: w, DNS: w, System: w, NetBird: w,
 		Daemon: func(profile string) Daemon { return daemon{w, profile} },
 		Resolve: func(context.Context, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
@@ -83,6 +95,7 @@ func newWorld(t *testing.T) *world {
 		Timing: Timing{
 			Poll: time.Millisecond, Stable: 2 * time.Millisecond, StableTimeout: 80 * time.Millisecond,
 			DaemonTimeout: 80 * time.Millisecond, ConnectTimeout: 80 * time.Millisecond, LoginTimeout: time.Second,
+			GateLockTimeout: 20 * time.Millisecond,
 		},
 		Log: func(format string, args ...any) {
 			w.mu.Lock()
@@ -131,6 +144,10 @@ func unitName(u platform.Unit) string {
 // lock does not wait: the fake gate runs inside of Start, so a command that
 // holds the lock during a start would block it for ever on a real system.
 func (w *world) lock(ctx context.Context, _ func()) (func(), error) {
+	if w.lockBusy {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -162,9 +179,66 @@ func (w *world) setState(u platform.Unit, s platform.ActiveState) {
 	w.units[u] = s
 }
 
-func (w *world) Install(context.Context, string) error          { return nil }
-func (w *world) Uninstall(context.Context) error                { return nil }
-func (w *world) SetEnabled(context.Context, string, bool) error { return nil }
+func (w *world) Install(context.Context, string) error { return nil }
+
+func (w *world) Uninstall(context.Context) error {
+	w.record("uninstall units")
+	return nil
+}
+
+func (w *world) SetEnabled(_ context.Context, profile string, enabled bool) error {
+	w.record("enable %s %v", profile, enabled)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if enabled {
+		w.enabled[profile] = true
+	} else {
+		delete(w.enabled, profile)
+	}
+	return nil
+}
+
+func (w *world) Instances(context.Context) ([]string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	names := slices.Collect(maps.Keys(w.enabled))
+	for u, s := range w.units {
+		if s != platform.StateInactive {
+			names = append(names, u.Profile)
+		}
+	}
+	return names, nil
+}
+
+func (w *world) Leftovers(_ context.Context, profiles []string) ([]platform.Leftover, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []platform.Leftover
+	for _, l := range w.leftovers {
+		if profiles == nil || slices.Contains(profiles, l.Profile) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (w *world) Remove(_ context.Context, l platform.Leftover) error {
+	w.record("remove %s", l.What)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.leftovers = slices.DeleteFunc(w.leftovers, func(o platform.Leftover) bool { return o.What == l.What })
+	return nil
+}
+
+func (w *world) NormalService(context.Context) (platform.UnitState, error) { return w.normal, nil }
+
+func (w *world) Installation(context.Context, string, string) ([]platform.Problem, []string, error) {
+	return nil, nil, nil
+}
+
+func (w *world) FilterChains(context.Context) ([]platform.FilterChain, error) { return nil, nil }
+
+func (w *world) UDPPorts() (map[int]bool, error) { return map[int]bool{}, nil }
 
 func (w *world) Start(ctx context.Context, u platform.Unit) error {
 	if err := ctx.Err(); err != nil {
@@ -203,7 +277,10 @@ func (w *world) Stop(ctx context.Context, u platform.Unit) error {
 }
 
 func (w *world) State(_ context.Context, u platform.Unit) (platform.UnitState, error) {
-	return platform.UnitState{Active: w.state(u)}, nil
+	active := w.state(u)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return platform.UnitState{Active: active, Enabled: !u.Probe && w.enabled[u.Profile]}, nil
 }
 
 func (w *world) Claims(_ context.Context, exclude []string) ([]collision.Claim, error) {
@@ -290,13 +367,21 @@ func (d daemon) Networks(context.Context) ([]netbird.Network, error) {
 }
 
 func (d daemon) DeselectNetworks(_ context.Context, ids []string) error {
-	d.w.record("deselect %s %s", d.profile, strings.Join(ids, ","))
+	return d.setSelected("deselect", ids, false)
+}
+
+func (d daemon) SelectNetworks(_ context.Context, ids []string) error {
+	return d.setSelected("select", ids, true)
+}
+
+func (d daemon) setSelected(verb string, ids []string, selected bool) error {
+	d.w.record("%s %s %s", verb, d.profile, strings.Join(ids, ","))
 	d.w.mu.Lock()
 	defer d.w.mu.Unlock()
 	routes := d.w.networks[d.profile].routes
 	for i := range routes {
 		if slices.Contains(ids, routes[i].ID) {
-			routes[i].Selected = false
+			routes[i].Selected = selected
 		}
 	}
 	return nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -253,5 +254,21 @@ func TestClaimsNeedsAnAddress(t *testing.T) {
 	_, _, err = Claims(t.Context(), "work", Status{}, nil, Resolve)
 	if !errors.Is(err, ErrPermission) {
 		t.Errorf("Claims() without details = %v, want ErrPermission", err)
+	}
+}
+
+// Select must add to the selection, not replace it.
+func TestSelectNetworks(t *testing.T) {
+	var path, body string
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		path, body = r.URL.Path, string(data)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	if err := c.SelectNetworks(t.Context(), []string{"lan-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/daemon.DaemonService/SelectNetworks" || body != `{"append":true,"networkIDs":["lan-a"]}` {
+		t.Errorf("request = %s %s", path, body)
 	}
 }

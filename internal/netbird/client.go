@@ -158,6 +158,11 @@ func (c *Client) DeselectNetworks(ctx context.Context, ids []string) error {
 	return c.call(ctx, "DeselectNetworks", map[string]any{"networkIDs": ids}, &struct{}{})
 }
 
+// SelectNetworks uses these networks again, in addition to the selected ones.
+func (c *Client) SelectNetworks(ctx context.Context, ids []string) error {
+	return c.call(ctx, "SelectNetworks", map[string]any{"networkIDs": ids, "append": true}, &struct{}{})
+}
+
 func (c *Client) call(ctx context.Context, method string, in, out any) error {
 	body, err := json.Marshal(in)
 	if err != nil {

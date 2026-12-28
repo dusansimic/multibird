@@ -14,10 +14,13 @@ type Host struct {
 	lab      *Lab
 	name     string
 	hostname string
+	// release gives the place of the host to the next one.
+	release func()
 }
 
 // StartHost starts a new host container and waits until it is ready. label makes
-// the name readable; it does not have to be unique.
+// the name readable; it does not have to be unique. It waits while the maximum
+// number of hosts runs, so one test must not use two hosts.
 func (l *Lab) StartHost(ctx context.Context, label string) (*Host, error) {
 	hostname := hostnameFor(label, strings.ToLower(rand.Text()[:6]))
 	h := &Host{lab: l, name: l.prefix + "host-" + hostname, hostname: hostname}
@@ -31,26 +34,52 @@ func (l *Lab) StartHost(ctx context.Context, label string) (*Host, error) {
 	}
 	args = append(args, capabilities()...)
 	args = append(args, l.Image())
+	release, err := l.slot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	h.release = release
 	if _, err := podman(ctx, nil, args...); err != nil {
+		h.release()
 		return nil, fmt.Errorf("start host: %w", err)
 	}
 	if err := h.waitReady(ctx); err != nil {
 		journal, _ := h.Exec(context.WithoutCancel(ctx), "journalctl", "--no-pager", "--lines", "30")
 		err = fmt.Errorf("%w\n%s", err, journal)
-		return nil, errors.Join(err, removeContainers(context.WithoutCancel(ctx), h.name))
+		err = errors.Join(err, removeContainers(context.WithoutCancel(ctx), h.name))
+		h.release()
+		return nil, err
 	}
 	return h, nil
 }
 
 func (h *Host) waitReady(ctx context.Context) error {
-	return WaitFor(ctx, startTimeout, "host "+h.name, func(ctx context.Context) (bool, error) {
-		_, err := h.Exec(ctx, "systemctl", "is-active", "--quiet", "lab-dns.service")
-		var exit *ExitError
-		if errors.As(err, &exit) {
-			return false, nil
-		}
-		return err == nil, err
-	})
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	// The loop runs in the host: each "podman exec" takes long on a busy
+	// computer.
+	_, err := h.Exec(ctx, "sh", "-c", "until systemctl is-active --quiet lab-dns.service; do sleep 0.1; done")
+	if err != nil {
+		return fmt.Errorf("wait for host %s: %w", h.name, err)
+	}
+	return nil
+}
+
+// Restart reboots the host and waits until its boot is complete.
+func (h *Host) Restart(ctx context.Context) error {
+	if _, err := podman(ctx, nil, "restart", "--time", "30", h.name); err != nil {
+		return fmt.Errorf("restart host: %w", err)
+	}
+	if err := h.waitReady(ctx); err != nil {
+		return err
+	}
+	// The exit code tells the state, which the caller checks.
+	_, err := h.Exec(ctx, "systemctl", "is-system-running", "--wait")
+	var exit *ExitError
+	if errors.As(err, &exit) {
+		return nil
+	}
+	return err
 }
 
 // hostnameFor makes a valid host name, which NetBird also uses as peer name.
@@ -97,8 +126,7 @@ func (h *Host) Copy(ctx context.Context, src, dst string) error {
 
 // Remove removes the host and its peers in both networks.
 func (h *Host) Remove(ctx context.Context) error {
-	return errors.Join(
-		removeContainers(ctx, h.name),
-		h.lab.deletePeers(ctx, h.hostname),
-	)
+	err := removeContainers(ctx, h.name)
+	h.release()
+	return errors.Join(err, h.lab.deletePeers(ctx, h.hostname))
 }

@@ -1,13 +1,14 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/dusansimic/multibird/internal/lifecycle"
 	"github.com/dusansimic/multibird/internal/netbird"
 	"github.com/dusansimic/multibird/internal/platform"
 	"github.com/dusansimic/multibird/internal/registry"
@@ -17,7 +18,10 @@ func (a *app) installCommand() *cobra.Command {
 	return needsRoot(&cobra.Command{
 		Use:   "install",
 		Short: "Install the program, the systemd units and the directories",
-		Args:  cobra.NoArgs,
+		Long: `Copy this program to /usr/local/bin and write the systemd units, the wrappers
+for iptables and the directories. Run it again after an update of multibird.`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: noCompletion,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			m, system, err := a.manager()
 			if err != nil {
@@ -68,33 +72,49 @@ func installBinary(paths platform.Paths) error {
 }
 
 func (a *app) uninstallCommand() *cobra.Command {
-	return needsRoot(&cobra.Command{
+	var stop, purge, yes bool
+	cmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Stop all profiles and remove the systemd units",
-		Args:  cobra.NoArgs,
+		Short: "Remove the systemd units, the wrappers and the runtime files",
+		Long: `Remove the start at boot, the systemd units, the wrappers and the runtime files
+of multibird.
+
+It refuses while profiles run, unless --stop stops them. The profiles and their
+keys stay, so install brings them back. --purge also deletes the registry and the
+state with all private keys, after a confirmation. The program itself stays.`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: noCompletion,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			m, system, err := a.manager()
+			m, _, err := a.manager()
 			if err != nil {
 				return err
 			}
-			reg, err := m.Store.Load()
+			if purge {
+				question := fmt.Sprintf("Delete all profiles and their private keys in %s? This cannot be undone.", m.Paths.StateRoot())
+				if err := a.confirm(cmd, yes, question); err != nil {
+					return err
+				}
+			}
+			stopped, err := m.Uninstall(cmd.Context(), lifecycle.UninstallOptions{Stop: stop, Purge: purge})
+			if len(stopped) > 0 {
+				if _, printErr := fmt.Fprintln(a.stdout, "Stopped:", strings.Join(stopped, ", ")); printErr != nil {
+					return printErr
+				}
+			}
 			if err != nil {
 				return err
 			}
-			var errs []error
-			for _, name := range reg.Names() {
-				_, err := m.Down(cmd.Context(), name)
-				errs = append(errs, err)
+			kept := "The profiles and their keys stay in " + m.Paths.ConfigDir() + " and " + m.Paths.StateRoot() + "."
+			if purge {
+				kept = "The profiles and their keys are deleted."
 			}
-			// Without the units, a running profile could not be stopped.
-			if err := errors.Join(errs...); err != nil {
-				return err
-			}
-			if err := system.Service.Uninstall(cmd.Context()); err != nil {
-				return err
-			}
-			_, err = fmt.Fprintln(a.stdout, "Removed the units. The profiles and their keys stay.")
+			_, err = fmt.Fprintf(a.stdout, "Removed the units, the wrappers and the runtime files. %s\nThe program stays. To remove it: sudo rm %s\n",
+				kept, m.Paths.Binary())
 			return err
 		},
-	})
+	}
+	cmd.Flags().BoolVar(&stop, "stop", false, "stop the profiles that run")
+	cmd.Flags().BoolVar(&purge, "purge", false, "also delete all profiles with their private keys")
+	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask before --purge")
+	return needsRoot(cmd)
 }

@@ -92,8 +92,8 @@ func TestUpOfARunningProfileChangesNothing(t *testing.T) {
 	w := newWorld(t)
 	w.mustUp("a")
 	w.calls = nil
-	res, err := w.up("a", UpOptions{SkipRoutes: []string{"lan-a"}})
-	if err != nil || !res.AlreadyRunning || res.Report != nil {
+	res, err := w.up("a", UpOptions{})
+	if err != nil || !res.AlreadyRunning || res.Changed || res.Report != nil {
 		t.Errorf("Up() = %+v, %v, want already running", res, err)
 	}
 	if len(w.calls) != 0 {

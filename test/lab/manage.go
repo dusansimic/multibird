@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"sync"
 )
 
 type peer struct {
@@ -182,6 +183,9 @@ func (l *Lab) router(ctx context.Context, n Network, token string) (peer, error)
 
 // RouterIP returns the overlay address of the routing peer.
 func (l *Lab) RouterIP(ctx context.Context, n Network) (netip.Addr, error) {
+	if ip, ok := l.routers.Load(n.Name); ok {
+		return ip.(netip.Addr), nil
+	}
 	ns, err := l.networkState(n)
 	if err != nil {
 		return netip.Addr{}, err
@@ -190,6 +194,7 @@ func (l *Lab) RouterIP(ctx context.Context, n Network) (netip.Addr, error) {
 	if err != nil {
 		return netip.Addr{}, err
 	}
+	l.routers.Store(n.Name, p.IP)
 	return p.IP, nil
 }
 
@@ -205,24 +210,34 @@ func (l *Lab) PingFromRouter(ctx context.Context, n Network, addr netip.Addr) (b
 	return err == nil, err
 }
 
-// deletePeers removes the peers with this name from all networks.
+// deletePeers removes the peers with this name from all networks. The networks
+// are independent, so it works on all of them at the same time.
 func (l *Lab) deletePeers(ctx context.Context, name string) error {
-	for _, n := range servers() {
-		ns, err := l.networkState(n)
-		if err != nil {
-			return err
+	networks := servers()
+	errs := make([]error, len(networks))
+	var wg sync.WaitGroup
+	for i, n := range networks {
+		wg.Go(func() { errs[i] = l.deleteNetworkPeers(ctx, n, name) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (l *Lab) deleteNetworkPeers(ctx context.Context, n Network, name string) error {
+	ns, err := l.networkState(n)
+	if err != nil {
+		return err
+	}
+	peers, err := l.peers(ctx, n, ns.Token)
+	if err != nil {
+		return err
+	}
+	for _, p := range peers {
+		if p.Name != name {
+			continue
 		}
-		peers, err := l.peers(ctx, n, ns.Token)
-		if err != nil {
-			return err
-		}
-		for _, p := range peers {
-			if p.Name != name {
-				continue
-			}
-			if err := l.call(ctx, n, ns.Token, "DELETE", "/peers/"+p.ID, nil, nil); err != nil {
-				return fmt.Errorf("delete peer %s: %w", name, err)
-			}
+		if err := l.call(ctx, n, ns.Token, "DELETE", "/peers/"+p.ID, nil, nil); err != nil {
+			return fmt.Errorf("delete peer %s: %w", name, err)
 		}
 	}
 	return nil

@@ -93,3 +93,49 @@ func TestHostnameFor(t *testing.T) {
 		}
 	}
 }
+
+// All processes of one lab share the places for hosts.
+func TestSlots(t *testing.T) {
+	open := func() *Lab {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l, err := Open(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	l := open()
+	t.Cleanup(func() {
+		paths, _ := filepath.Glob(l.lockPath("*"))
+		for _, path := range paths {
+			_ = os.Remove(path)
+		}
+	})
+	short := func() (func(), error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		return l.slot(ctx)
+	}
+	var releases []func()
+	for range maxHosts {
+		release, err := short()
+		if err != nil {
+			t.Fatal(err)
+		}
+		releases = append(releases, release)
+	}
+	if _, err := short(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("one host too many: %v", err)
+	}
+	releases[3]()
+	release, err := short()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range append(releases, release) {
+		r()
+	}
+}

@@ -30,7 +30,7 @@ func (m *Manager) Gate(ctx context.Context, name string) (err error) {
 	}()
 
 	l := &lock{m: m}
-	if err := l.acquire(ctx); err != nil {
+	if err := m.gateLock(ctx, l, name); err != nil {
 		return err
 	}
 	defer l.release()
@@ -72,6 +72,18 @@ func (m *Manager) Gate(ctx context.Context, name string) (err error) {
 		return err
 	}
 	return m.Store.RemoveRejection(name)
+}
+
+// gateLock takes the lock, but does not wait for ever: at boot nobody can see
+// that a unit hangs.
+func (m *Manager) gateLock(ctx context.Context, l *lock, name string) error {
+	limited, cancel := context.WithTimeout(ctx, m.Timing.GateLockTimeout)
+	defer cancel()
+	err := l.acquire(limited)
+	if err != nil && ctx.Err() == nil && limited.Err() != nil {
+		return fmt.Errorf("another multibird command did not release the lock in %s: start the profile with multibird up %s", m.Timing.GateLockTimeout, name)
+	}
+	return err
 }
 
 // Release removes the claim of a profile whose unit stopped. It takes no lock:

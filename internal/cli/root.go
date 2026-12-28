@@ -29,13 +29,15 @@ type app struct {
 	euid       func() int
 	sudo       func(args []string) error
 	isTerminal func(io.Writer) bool
-	noColor    bool
+	// inputIsTerminal reports whether a user can answer a question.
+	inputIsTerminal func(io.Reader) bool
+	noColor         bool
 	// started is true after the arguments of a command are accepted.
 	started bool
 }
 
 func newApp(stdout, stderr io.Writer) *app {
-	return &app{stdout: stdout, stderr: stderr, euid: os.Geteuid, sudo: execSudo, isTerminal: isTerminal}
+	return &app{stdout: stdout, stderr: stderr, euid: os.Geteuid, sudo: execSudo, isTerminal: isTerminal, inputIsTerminal: inputIsTerminal}
 }
 
 func (a *app) execute(ctx context.Context, version string, args []string) int {
@@ -66,8 +68,17 @@ func (a *app) execute(ctx context.Context, version string, args []string) int {
 
 func (a *app) command(version string, args []string) *cobra.Command {
 	root := &cobra.Command{
-		Use:           "multibird",
-		Short:         "Run many NetBird profiles at the same time",
+		Use:   "multibird",
+		Short: "Run many NetBird profiles at the same time",
+		Long: `Run many NetBird profiles at the same time, each with its own NetBird daemon.
+
+Before a profile starts, multibird checks that its networks do not collide with
+the networks of this computer and of the other profiles.
+
+Commands that change the system run again through sudo.
+
+Exit codes: 0 success, 1 error, 2 wrong use, 3 network collision, 4 login
+necessary.`,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -95,12 +106,16 @@ func (a *app) command(version string, args []string) *cobra.Command {
 		a.installCommand(),
 		a.uninstallCommand(),
 		a.addCommand(),
+		a.importCommand(),
+		a.setCommand(),
+		a.removeCommand(),
 		a.upCommand(),
 		a.downCommand(),
 		a.checkCommand(),
 		a.listCommand(),
 		a.statusCommand(),
 		a.execCommand(),
+		a.doctorCommand(),
 		a.gateCommand(),
 		a.releaseCommand(),
 		newVersionCommand(version),

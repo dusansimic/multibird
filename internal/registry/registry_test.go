@@ -162,3 +162,21 @@ func TestSnapshotOfAnotherProfileIsRefused(t *testing.T) {
 		t.Error("Snapshot() accepted the file of another profile")
 	}
 }
+
+func TestRemoveFreesTheIndex(t *testing.T) {
+	r := &Registry{}
+	for _, name := range []string{"a", "b"} {
+		if _, err := r.Add(name, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Remove("a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second Remove() = %v", err)
+	}
+	if p, err := r.Add("c", ""); err != nil || p.Index != 0 {
+		t.Errorf("Add() after Remove() = %+v, %v", p, err)
+	}
+}

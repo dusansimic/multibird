@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/dusansimic/multibird/internal/collision"
@@ -47,6 +48,35 @@ func (s *Store) Snapshot(profile string) (Networks, error) {
 // checks of other profiles.
 func (s *Store) SaveSnapshot(n Networks) error {
 	return writeJSON(s.paths.Snapshot(n.Profile), n)
+}
+
+// RemoveSnapshot removes the snapshot, if there is one.
+func (s *Store) RemoveSnapshot(profile string) error {
+	return remove(s.paths.Snapshot(profile))
+}
+
+// SnapshotNames returns the profiles that have a snapshot.
+func (s *Store) SnapshotNames() ([]string, error) { return jsonNames(s.paths.SnapshotDir()) }
+
+// ClaimNames returns the profiles that have a claim.
+func (s *Store) ClaimNames() ([]string, error) { return jsonNames(s.paths.ClaimsDir()) }
+
+func jsonNames(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		// The temporary files of WriteFile start with a dot.
+		if name, ok := strings.CutSuffix(e.Name(), ".json"); ok && !strings.HasPrefix(name, ".") {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
 // Claim returns the networks of a profile that starts or runs. The error is

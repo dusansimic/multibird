@@ -77,3 +77,18 @@ run = "go run ./test/lab/cmd status"
 [tasks.e2e]
 description = "Run the end-to-end tests (starts the lab if necessary)"
 run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/..."
+
+# Two shards of the end-to-end tests. They can run at the same time against the
+# same lab: "mise run e2e:1 ::: e2e:2". The second shard runs every test that is
+# not in the first one, so a new test cannot get lost. All processes together run
+# at most 8 test hosts.
+[tasks."e2e:1"]
+description = "Run the first half of the end-to-end tests"
+run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/... -run '{{ vars.e2e_shard1 }}'"
+
+[tasks."e2e:2"]
+description = "Run the second half of the end-to-end tests"
+run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/... -skip '{{ vars.e2e_shard1 }}'"
+
+[vars]
+e2e_shard1 = "^(TestTwoProfiles|TestWithTheStockService|TestImportAndRemove|TestDoctorFindsAFirewallThatDrops|TestRouteEqualToLAN|TestBootWithACollision|TestConcurrentStartOfCollidingUnits|TestInterruptAndMissingLogin)$"

@@ -107,14 +107,18 @@ func ping(ctx context.Context, h *lab.Host, addr netip.Addr) (bool, error) {
 	return err == nil, err
 }
 
+// untilReply is a shell command that waits for a reply from the address in $0.
+// The loop runs in the host, because each "podman exec" takes long on a busy
+// computer. ping waits one second for a reply itself.
+const untilReply = `until ping -c1 -W1 -q "$0" >/dev/null 2>&1; do sleep 0.1; done`
+
 func waitReachable(t *testing.T, h *lab.Host, addr netip.Addr) {
 	t.Helper()
-	err := lab.WaitFor(t.Context(), reachTimeout, "a reply from "+addr.String(), func(ctx context.Context) (bool, error) {
-		return ping(ctx, h, addr)
-	})
-	if err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), reachTimeout)
+	defer cancel()
+	if _, err := h.Exec(ctx, "sh", "-c", untilReply, addr.String()); err != nil {
 		routes, _ := h.Exec(t.Context(), "ip", "route", "show", "table", "all")
-		t.Fatalf("%v\nroutes:\n%s", err, routes)
+		t.Fatalf("no reply from %s: %v\nroutes:\n%s", addr, err, routes)
 	}
 }
 

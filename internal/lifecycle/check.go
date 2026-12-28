@@ -142,7 +142,9 @@ func (m *Manager) currentClaims(ctx context.Context, p registry.Profile, login L
 		claims, err = m.liveClaims(ctx, unit)
 	} else {
 		res.Source = SourceProbe
-		claims, err = m.probe(ctx, p, login, nil)
+		var dry probed
+		dry, err = m.probe(ctx, p, login, selection{})
+		claims = dry.claims
 	}
 	if err == nil {
 		return claims, nil

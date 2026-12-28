@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,10 @@ import (
 
 // MinVersion is the oldest NetBird that multibird is tested with.
 const MinVersion = "0.85.2"
+
+// NewestTestedVersion is the newest NetBird whose variables were checked. A
+// newer one can change the variables that keep the daemons apart.
+const NewestTestedVersion = "0.86.0"
 
 // outputDelay is how long "netbird up" runs before the user sees its output. A
 // command that needs no login ends before it, and one that shows a login URL
@@ -67,15 +72,24 @@ func (c CLI) Command(ctx context.Context, socket string, args ...string) *exec.C
 	return cmd
 }
 
-// CheckVersion fails if the program is older than MinVersion.
-func (c CLI) CheckVersion(ctx context.Context) error {
+// Version returns the version of the program.
+func (c CLI) Version(ctx context.Context) (string, error) {
 	cmd := exec.CommandContext(ctx, c.Path, "version") //nolint:gosec // G204: see Command
 	cmd.Env = CleanEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("read the NetBird version: %w", err)
+		return "", fmt.Errorf("read the NetBird version: %w", err)
 	}
-	return checkVersion(strings.TrimSpace(string(out)))
+	return strings.TrimSpace(string(out)), nil
+}
+
+// CheckVersion fails if the program is older than MinVersion.
+func (c CLI) CheckVersion(ctx context.Context) error {
+	version, err := c.Version(ctx)
+	if err != nil {
+		return err
+	}
+	return checkVersion(version)
 }
 
 func checkVersion(version string) error {
@@ -84,15 +98,26 @@ func checkVersion(version string) error {
 		return fmt.Errorf("NetBird version %q: not a release version, multibird needs %s or later", version, MinVersion)
 	}
 	want, _ := parseVersion(MinVersion)
-	for i := range got {
-		if got[i] != want[i] {
-			if got[i] < want[i] {
-				return fmt.Errorf("NetBird %s is too old, multibird needs %s or later", version, MinVersion)
-			}
-			return nil
-		}
+	if slices.Compare(got[:], want[:]) < 0 {
+		return fmt.Errorf("NetBird %s is too old, multibird needs %s or later", version, MinVersion)
 	}
 	return nil
+}
+
+// Release reports whether version is the version of a release.
+func Release(version string) bool {
+	_, ok := parseVersion(version)
+	return ok
+}
+
+// Supported fails if version is older than MinVersion or is not a release.
+func Supported(version string) error { return checkVersion(version) }
+
+// Untested reports whether a release is newer than the newest tested one.
+func Untested(version string) bool {
+	got, ok := parseVersion(version)
+	newest, _ := parseVersion(NewestTestedVersion)
+	return ok && slices.Compare(got[:], newest[:]) > 0
 }
 
 // parseVersion reads "1.2.3", with an optional "v" and an optional suffix.

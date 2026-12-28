@@ -41,12 +41,26 @@ func (p Paths) SystemDirs() []string {
 // UnitDir is the directory for the unit files of multibird.
 func (p Paths) UnitDir() string { return p.join("etc/systemd/system") }
 
+// ConfigDir is the configuration directory of multibird.
+func (p Paths) ConfigDir() string { return p.join("etc/multibird") }
+
 // Registry is the list of profiles.
 func (p Paths) Registry() string { return p.join("etc/multibird/profiles.json") }
 
+// StateRoot has all state of multibird that stays after a reboot.
+func (p Paths) StateRoot() string { return p.join("var/lib/multibird") }
+
+// ProfilesDir has the state directories of the profiles.
+func (p Paths) ProfilesDir() string { return p.join("var/lib/multibird/profiles") }
+
 // ProfileDir is the NetBird state directory of a profile.
 func (p Paths) ProfileDir(profile string) string {
-	return p.join("var/lib/multibird/profiles", profile)
+	return filepath.Join(p.ProfilesDir(), profile)
+}
+
+// LoggedIn exists if the profile has an identity that a server knows.
+func (p Paths) LoggedIn(profile string) string {
+	return filepath.Join(p.ProfileDir(profile), "multibird-logged-in")
 }
 
 // SetupKey is the setup key of a profile until its first login. It is in the
@@ -68,6 +82,9 @@ func (p Paths) SnapshotDir() string { return p.join("var/lib/multibird/snapshots
 func (p Paths) Snapshot(profile string) string {
 	return filepath.Join(p.SnapshotDir(), profile+".json")
 }
+
+// RunRoot has all files of multibird that do not stay after a reboot.
+func (p Paths) RunRoot() string { return p.join("run/multibird") }
 
 // RunDir is the runtime directory of a profile.
 func (p Paths) RunDir(profile string) string { return p.join("run/multibird", profile) }
@@ -98,6 +115,31 @@ func (p Paths) Rejection(profile string) string {
 
 // Lock is the lock file for all changes.
 func (p Paths) Lock() string { return p.join("run/multibird/lock") }
+
+// NormalStateDir is the state directory of the NetBird service that multibird
+// does not manage.
+func (p Paths) NormalStateDir() string { return p.join("var/lib/netbird") }
+
+// NormalSocket is the default socket of NetBird. /var/run is a link to /run.
+func (p Paths) NormalSocket() string { return p.join("run/netbird.sock") }
+
+// WantsDir has a link for each unit that starts at boot.
+func (p Paths) WantsDir() string { return p.join("etc/systemd/system/multi-user.target.wants") }
+
+// NSSwitch tells which sources of host names the system uses.
+func (p Paths) NSSwitch() string { return p.join("etc/nsswitch.conf") }
+
+// ProcUDP lists the UDP sockets of IPv4 and of IPv6.
+func (p Paths) ProcUDP() []string { return []string{p.join("proc/net/udp"), p.join("proc/net/udp6")} }
+
+// SELinuxEnforce has "1" if SELinux enforces its policy.
+func (p Paths) SELinuxEnforce() string { return p.join("sys/fs/selinux/enforce") }
+
+// HomeDirs are the directories with the files of users. systemd cannot run a
+// program there on a host with SELinux.
+func (p Paths) HomeDirs() []string {
+	return []string{p.join("home"), p.join("var/home"), p.join("root"), p.join("var/roothome")}
+}
 
 // ResolvedCgroup lists the processes of systemd-resolved.
 func (p Paths) ResolvedCgroup() string {

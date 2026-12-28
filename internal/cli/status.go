@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/dusansimic/multibird/internal/collision"
 	"github.com/dusansimic/multibird/internal/lifecycle"
 )
 
@@ -37,23 +38,53 @@ func (a *app) statuses(cmd *cobra.Command, names []string) ([]lifecycle.ProfileS
 	return out, nil
 }
 
+func (a *app) printJSON(statuses []lifecycle.ProfileStatus) error {
+	e := json.NewEncoder(a.stdout)
+	e.SetIndent("", "  ")
+	return e.Encode(map[string]any{"profiles": statuses})
+}
+
+// whyNotStarted is one line about the rejection of the start gate. A collision
+// report has the network of the profile on one line and the other network on
+// the next one.
+func whyNotStarted(reason string) string {
+	lines := strings.Split(reason, "\n")
+	words := func(line string) string { return strings.Join(strings.Fields(line), " ") }
+	i := slices.IndexFunc(lines, func(line string) bool {
+		return strings.HasPrefix(line, string(collision.Block)+" ")
+	})
+	if i < 1 {
+		return lines[0]
+	}
+	other := ""
+	if i+1 < len(lines) && strings.HasPrefix(lines[i+1], " ") {
+		other = ", with " + words(lines[i+1])
+	}
+	return lines[0] + ": " + words(lines[i]) + other
+}
+
 func (a *app) listCommand() *cobra.Command {
-	return &cobra.Command{
-		Use:   "list",
-		Short: "List the profiles with their state",
-		Args:  cobra.NoArgs,
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:               "list",
+		Short:             "List the profiles with their state",
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: noCompletion,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			statuses, err := a.statuses(cmd, nil)
 			if err != nil {
 				return err
+			}
+			if asJSON {
+				return a.printJSON(statuses)
 			}
 			if len(statuses) == 0 {
 				_, err := fmt.Fprintln(a.stdout, "There is no profile. Add one with multibird add.")
 				return err
 			}
 			w := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
-			rows := []string{"NAME\tSTATE\tINTERFACE\tADDRESS\tPEERS\tROUTES"}
-			var notes []string
+			rows := []string{"NAME\tSTATE\tBOOT\tINTERFACE\tADDRESS\tPEERS\tROUTES"}
+			var notes, rejected []string
 			for _, s := range statuses {
 				peers, routes := "-", "-"
 				if s.Peers != nil {
@@ -72,7 +103,14 @@ func (a *app) listCommand() *cobra.Command {
 				if address == "" {
 					address = "-"
 				}
-				rows = append(rows, strings.Join([]string{s.Name, s.State, s.Interface, address, peers, routes}, "\t"))
+				boot := "no"
+				if s.Enabled {
+					boot = "yes"
+				}
+				rows = append(rows, strings.Join([]string{s.Name, s.State, boot, s.Interface, address, peers, routes}, "\t"))
+				if s.State == lifecycle.StateRejected {
+					rejected = append(rejected, fmt.Sprintf("%s: not started: %s (details: multibird status %s)", s.Name, printable(whyNotStarted(s.Reason)), s.Name))
+				}
 				if s.Note != "" && !slices.Contains(notes, s.Note) {
 					notes = append(notes, s.Note)
 				}
@@ -83,6 +121,11 @@ func (a *app) listCommand() *cobra.Command {
 			if err := w.Flush(); err != nil {
 				return err
 			}
+			for _, line := range rejected {
+				if _, err := fmt.Fprintln(a.stdout, line); err != nil {
+					return err
+				}
+			}
 			for _, note := range notes {
 				if _, err := fmt.Fprintln(a.stdout, "Note:", note); err != nil {
 					return err
@@ -91,6 +134,8 @@ func (a *app) listCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "write the state as JSON")
+	return cmd
 }
 
 func (a *app) statusCommand() *cobra.Command {
@@ -98,16 +143,17 @@ func (a *app) statusCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status [name]",
 		Short: "Show the state of the profiles",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Show the state, the address, the routes and the start at boot of the profiles,
+and the reason if the start of a profile was not permitted. It works without
+root, with less details for a user who does not own a profile.`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			statuses, err := a.statuses(cmd, args)
 			if err != nil {
 				return err
 			}
 			if asJSON {
-				e := json.NewEncoder(a.stdout)
-				e.SetIndent("", "  ")
-				return e.Encode(map[string]any{"profiles": statuses})
+				return a.printJSON(statuses)
 			}
 			var b strings.Builder
 			for _, s := range statuses {
@@ -121,6 +167,7 @@ func (a *app) statusCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "write the state as JSON")
+	cmd.ValidArgsFunction = a.profiles(false)
 	return cmd
 }
 
@@ -132,6 +179,9 @@ func writeStatus(b *strings.Builder, s lifecycle.ProfileStatus) {
 	}
 	fmt.Fprintln(b, s.Name)
 	line("state", s.State)
+	if s.Enabled {
+		line("boot", "starts at boot")
+	}
 	line("interface", fmt.Sprintf("%s, port %d", s.Interface, s.Port))
 	line("server", s.ManagementURL)
 	line("address", strings.Join(slices.DeleteFunc([]string{s.Address, s.IPv6}, func(v string) bool { return v == "" }), ", "))

@@ -30,6 +30,7 @@ type Daemon interface {
 	Status(ctx context.Context) (netbird.Status, error)
 	Networks(ctx context.Context) ([]netbird.Network, error)
 	DeselectNetworks(ctx context.Context, ids []string) error
+	SelectNetworks(ctx context.Context, ids []string) error
 }
 
 // NetBird is the NetBird program.
@@ -54,6 +55,11 @@ type Timing struct {
 	ConnectTimeout time.Duration
 	// LoginTimeout limits "netbird up", which includes the login of the user.
 	LoginTimeout time.Duration
+	// GateLockTimeout limits the wait of the start gate for the lock. It must
+	// be shorter than the start timeout of the unit (90 s): a unit that systemd
+	// stops because of its timeout fails, and a unit that the gate rejects is
+	// only skipped.
+	GateLockTimeout time.Duration
 }
 
 // DefaultTiming returns the limits for a real system.
@@ -65,6 +71,8 @@ func DefaultTiming() Timing {
 		DaemonTimeout:  15 * time.Second,
 		ConnectTimeout: 30 * time.Second,
 		LoginTimeout:   5 * time.Minute,
+
+		GateLockTimeout: 30 * time.Second,
 	}
 }
 
@@ -78,6 +86,7 @@ type Manager struct {
 	Service platform.Service
 	HostNet platform.HostNet
 	DNS     platform.DNS
+	System  platform.System
 	NetBird NetBird
 	// Daemon returns the client for the daemon of a profile.
 	Daemon  func(profile string) Daemon

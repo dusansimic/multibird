@@ -27,6 +27,7 @@ func (a *app) manager() (*lifecycle.Manager, *platform.Platform, error) {
 		Service: system.Service,
 		HostNet: system.HostNet,
 		DNS:     system.DNS,
+		System:  system.System,
 		NetBird: netbird.CLI{Path: paths.Netbird()},
 		Daemon: func(profile string) lifecycle.Daemon {
 			return netbird.NewClient(paths.JSONSocket(profile))

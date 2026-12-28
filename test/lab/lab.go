@@ -84,6 +84,9 @@ type Lab struct {
 	root   string
 	prefix string
 	log    io.Writer
+	// routers keeps the address of each routing peer, which does not change
+	// while the lab runs.
+	routers sync.Map
 }
 
 // Open returns the lab of the worktree that contains dir. It writes progress
@@ -157,6 +160,11 @@ func (l *Lab) logf(format string, args ...any) {
 // Up starts the lab. If the lab already works, Up changes nothing. If a part of
 // it does not work, Up builds the lab again.
 func (l *Lab) Up(ctx context.Context) error {
+	unlock, err := l.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := l.buildImage(ctx); err != nil {
 		return err
 	}
@@ -171,7 +179,7 @@ func (l *Lab) Up(ctx context.Context) error {
 	}
 	l.logf("start %s (%v)", l.prefix, reason)
 
-	if err := l.Down(ctx); err != nil {
+	if err := l.down(ctx); err != nil {
 		return err
 	}
 	if _, err := podman(ctx, nil, "network", "create", l.networkName()); err != nil {
@@ -213,11 +221,41 @@ func (l *Lab) Up(ctx context.Context) error {
 
 func (l *Lab) buildImage(ctx context.Context) error {
 	dir := filepath.Join(l.root, "test", "lab", "image")
+	sum, err := hashDir(dir)
+	if err != nil {
+		return fmt.Errorf("build host image: %w", err)
+	}
+	// A build that changes nothing takes some seconds, so skip it.
+	const label = "multibird.sources"
+	have, err := podman(ctx, nil, "image", "inspect", "--format", "{{index .Labels \""+label+"\"}}", l.Image())
+	if err == nil && strings.TrimSpace(have) == sum {
+		return nil
+	}
 	l.logf("build %s", l.Image())
-	if _, err := podman(ctx, nil, "build", "--quiet", "--tag", l.Image(), "--file", filepath.Join(dir, "Containerfile"), dir); err != nil {
+	if _, err := podman(ctx, nil, "build", "--quiet", "--tag", l.Image(), "--label", label+"="+sum,
+		"--file", filepath.Join(dir, "Containerfile"), dir); err != nil {
 		return fmt.Errorf("build host image: %w", err)
 	}
 	return nil
+}
+
+// hashDir is a hash of the names and the content of the files in dir.
+func hashDir(dir string) (string, error) {
+	// ReadDir sorts the files by name.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, e.Name())) //nolint:gosec // G304: a file of the image
+		if err != nil {
+			return "", err
+		}
+		// The length keeps the files apart.
+		_, _ = fmt.Fprintf(h, "%s %d\n%s", e.Name(), len(data), data)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // check returns nil if the lab works, or the reason why it does not.
@@ -249,6 +287,15 @@ func (l *Lab) check(ctx context.Context) error {
 // Down removes the containers, the network and the state of this lab. It keeps
 // the images.
 func (l *Lab) Down(ctx context.Context) error {
+	unlock, err := l.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return l.down(ctx)
+}
+
+func (l *Lab) down(ctx context.Context) error {
 	names, err := l.containers(ctx)
 	if err != nil {
 		return err

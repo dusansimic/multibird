@@ -30,16 +30,12 @@ func startMultibirdHost(t *testing.T) multibirdHost {
 	if err := h.Copy(t.Context(), binary, "/usr/local/bin/multibird"); err != nil {
 		t.Fatal(err)
 	}
-	h.run("multibird", "install")
 	// A new interface gets its IPv6 link-local address after a short time. This
 	// is not a change that a test must see.
-	err := lab.WaitFor(t.Context(), reachTimeout, "the addresses of the host", func(ctx context.Context) (bool, error) {
-		out, err := h.Exec(ctx, "ip", "-6", "addr", "show", "tentative")
-		return out == "", err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h.run("sh", "-ec", `
+		multibird install
+		timeout 45 sh -c 'while [ -n "$(ip -6 addr show tentative)" ]; do sleep 0.1; done'
+	`)
 	return h
 }
 
@@ -130,21 +126,20 @@ func (h multibirdHost) assertUnchanged(before string) {
 	}
 }
 
-func (h multibirdHost) unitState(unit string) string {
-	h.t.Helper()
-	return strings.TrimSpace(h.run("systemctl", "show", unit, "--property=ActiveState", "--value"))
-}
-
 // assertStopped checks that nothing of a profile runs or is reserved.
 func (h multibirdHost) assertStopped(name string) {
 	h.t.Helper()
-	for _, unit := range []string{"multibird@" + name, "multibird-probe@" + name} {
-		if state := h.unitState(unit); state != "inactive" {
-			h.t.Errorf("%s is %s, want inactive", unit, state)
-		}
+	out := h.run("sh", "-c", `
+		for unit in multibird@$0 multibird-probe@$0; do
+			state=$(systemctl show "$unit" --property=ActiveState --value)
+			[ "$state" = inactive ] || echo "$unit is $state, want inactive"
+		done
+		[ ! -e /run/multibird/claims/$0.json ] || echo "$0 still has a claim"
+		! ip link show wt-$0 >/dev/null 2>&1 || echo "the interface wt-$0 stays"
+	`, name)
+	if out != "" {
+		h.t.Errorf("profile %s is not stopped:\n%s", name, out)
 	}
-	h.expect(1, "test", "-e", "/run/multibird/claims/"+name+".json")
-	h.expect(1, "ip", "link", "show", "wt-"+name)
 }
 
 // assertProfile checks that a profile reaches its router and its LAN through its
@@ -155,23 +150,44 @@ func (h multibirdHost) assertProfile(name string, n lab.Network) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	for _, addr := range []netip.Addr{router, n.LANAddr} {
-		waitReachable(h.t, h.Host, addr)
-		if dev := routeDevice(h.t, h.Host, addr); dev != "wt-"+name {
-			h.t.Fatalf("route to %s uses %s, want wt-%s", addr, dev, name)
+	ctx, cancel := context.WithTimeout(h.t.Context(), reachTimeout)
+	defer cancel()
+	out, err := h.Exec(ctx, "sh", "-ec", `
+		for addr in "$1" "$2"; do
+			sh -c 'until ping -c1 -W1 -q "$0" >/dev/null 2>&1; do sleep 0.1; done' "$addr"
+			ip -o route get "$addr"
+		done
+		nft list table ip "netbird-$0" >/dev/null
+	`, name, router.String(), n.LANAddr.String())
+	if err != nil {
+		routes, _ := h.Exec(h.t.Context(), "ip", "route", "show", "table", "all")
+		h.t.Fatalf("profile %s does not work: %v\n%s\nroutes:\n%s", name, err, out, routes)
+	}
+	for line := range strings.Lines(out) {
+		// "ip -o" writes the second line of a route after a backslash.
+		if !strings.Contains(line, " dev wt-"+name+" ") {
+			h.t.Fatalf("a route of profile %s does not use wt-%s: %s", name, name, line)
 		}
 	}
-	h.run("nft", "list", "table", "ip", "netbird-"+name)
 }
 
 // isolation is what another profile must not change: the routes of a profile and
 // its firewall rules, in its own table and in the tables of iptables.
 func (h multibirdHost) isolation(name string) string {
 	h.t.Helper()
-	routes := h.run("ip", "route", "show", "table", "all", "dev", "wt-"+name)
-	table := h.run("nft", "--stateless", "--terse", "list", "table", "ip", "netbird-"+name)
-	shared := h.run("sh", "-ec", "{ iptables -S; ip6tables -S; } | { grep -w -- wt-"+name+" || true; }")
-	return routes + ownRules(table, "wt-"+name) + shared
+	const mark = "--mark--\n"
+	out := h.run("sh", "-ec", `
+		ip route show table all dev wt-$0
+		echo --mark--
+		nft --stateless --terse list table ip netbird-$0
+		echo --mark--
+		{ iptables -S; ip6tables -S; } | { grep -w -- wt-$0 || true; }
+	`, name)
+	parts := strings.Split(out, mark)
+	if len(parts) != 3 {
+		h.t.Fatalf("unexpected output:\n%s", out)
+	}
+	return parts[0] + ownRules(parts[1], "wt-"+name) + parts[2]
 }
 
 // withoutPeers removes the parts of a firewall that depend on the peers of a
@@ -289,19 +305,8 @@ func TestWithTheStockService(t *testing.T) {
 	h := startMultibirdHost(t)
 	a, b := lab.NetworkA(), lab.NetworkB()
 
-	h.run("netbird", "service", "install")
-	h.run("netbird", "service", "start")
-	err := lab.WaitFor(t.Context(), reachTimeout, "the stock service", func(ctx context.Context) (bool, error) {
-		_, err := h.Exec(ctx, "test", "-S", "/var/run/netbird.sock")
-		return err == nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stock := h.tenant(a, "stock")
-	if _, err := h.ExecInput(t.Context(), stock.SetupKey, "sh", "-c", "umask 077; cat >/root/stock.key"); err != nil {
-		t.Fatal(err)
-	}
+	h.startStock()
+	h.keyFile("/root/stock.key", h.tenant(a, "stock").SetupKey)
 	stockUp := func() {
 		t.Helper()
 		h.run("netbird", "up", "--setup-key-file", "/root/stock.key", "--management-url", env.ManagementURL(a))
@@ -440,6 +445,22 @@ func TestRouteEqualToLAN(t *testing.T) {
 	// A restart without multibird up, as after a failure of the daemon.
 	h.run("systemctl", "restart", "multibird@a")
 	assertSkipped()
+
+	// The same while the profile runs. The daemon stays.
+	pid := h.run("systemctl", "show", "multibird@a", "--property=MainPID")
+	if out := h.expect(3, "multibird", "up", "a", "--use-route", route); !strings.Contains(out, "lan0") {
+		t.Errorf("use-route with a collision:\n%s", out)
+	}
+	assertSkipped()
+	h.run("ip", "link", "del", "lan0")
+	h.expect(0, "multibird", "up", "a", "--use-route", route)
+	h.run("timeout", "15", "sh", "-c", `until ip route show "$0" | grep -q "dev wt-a"; do sleep 0.1; done`, lan.String())
+	h.expect(0, "multibird", "up", "a", "--skip-route", route)
+	h.run("timeout", "15", "sh", "-c", `while ip route show "$0" | grep -q "dev wt-a"; do sleep 0.1; done`, lan.String())
+	h.assertProfile("a", a)
+	if now := h.run("systemctl", "show", "multibird@a", "--property=MainPID"); now != pid {
+		t.Errorf("the daemon started again: %s, before %s", now, pid)
+	}
 }
 
 // Test 7 of the plan: names of both networks resolve, although they use the same
@@ -573,6 +594,18 @@ func TestInterruptAndMissingLogin(t *testing.T) {
 	h.assertUnchanged(before)
 	// The lock is free.
 	h.expect(0, "timeout", "10", "multibird", "down", "b")
+
+	// The server of b was wrong. b never logged in, so it can change.
+	a := lab.NetworkA()
+	h.keyFile("/root/b.key", h.tenant(a, "set").SetupKey)
+	h.expect(0, "multibird", "set", "b", "--management-url", env.ManagementURL(a), "--setup-key-file", "/root/b.key")
+	h.expect(0, "multibird", "up", "b")
+	h.assertProfile("b", a)
+	h.expect(0, "multibird", "down", "b")
+	out = h.expect(1, "multibird", "set", "b", "--management-url", env.ManagementURL(lab.NetworkB()))
+	if !strings.Contains(out, "logged in before") {
+		t.Errorf("set of the server after a login:\n%s", out)
+	}
 }
 
 // A normal user runs multibird: it uses sudo, and the user can then read the

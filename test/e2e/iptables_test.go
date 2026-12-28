@@ -59,16 +59,19 @@ func acceptRules(iface string) []string {
 // IPv4 and IPv6, and that iptables can read and find the rules.
 func (h multibirdHost) assertAcceptRules(name string) {
 	h.t.Helper()
-	for _, firewall := range firewalls {
-		list := h.run(firewall, "-S")
-		for _, rule := range acceptRules("wt-" + name) {
-			if n := strings.Count(list, rule+"\n"); n != 1 {
-				h.t.Errorf("%s has %d rules %q, want 1:\n%s", firewall, n, rule, list)
-				continue
-			}
-			check := append([]string{firewall, "-C"}, strings.Fields(strings.TrimPrefix(rule, "-A "))...)
-			h.expect(0, check...)
-		}
+	script := `
+		for firewall in iptables ip6tables; do
+			list=$($firewall -S)
+			for rule in "$@"; do
+				n=$(printf '%s\n' "$list" | grep -cFx -- "$rule" || true)
+				[ "$n" = 1 ] || echo "$firewall has $n rules $rule, want 1"
+				$firewall -C ${rule#-A } >/dev/null 2>&1 || echo "$firewall -C does not find $rule"
+			done
+		done
+	`
+	args := append([]string{"sh", "-c", script, "sh"}, acceptRules("wt-"+name)...)
+	if out := h.run(args...); out != "" {
+		h.t.Errorf("the accept rules of %s:\n%s", name, out)
 	}
 }
 
@@ -207,7 +210,7 @@ func TestWithoutIptables(t *testing.T) {
 	h.assertProfile("a", a)
 	h.assertNftables("a")
 
-	h.expect(0, "multibird", "uninstall")
+	h.expect(0, "multibird", "uninstall", "--stop")
 	h.assertStopped("a")
 	h.expect(1, "test", "-e", "/usr/local/libexec/multibird")
 }
