@@ -1,0 +1,303 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dusansimic/multibird/internal/collision"
+	"github.com/dusansimic/multibird/internal/netbird"
+	"github.com/dusansimic/multibird/internal/platform"
+	"github.com/dusansimic/multibird/internal/registry"
+)
+
+var errBoom = errors.New("boom")
+
+// network is what the server of a profile gives to it.
+type network struct {
+	overlay string
+	routes  []netbird.Network
+}
+
+// world is a fake host with NetBird daemons. Its service runs the real gate and
+// release, as the units do.
+type world struct {
+	t     *testing.T
+	m     *Manager
+	paths platform.Paths
+
+	mu       sync.Mutex
+	networks map[string]*network
+	units    map[platform.Unit]platform.ActiveState
+	// loggedIn has the profiles with a login. connected has the profiles whose
+	// probe ran "netbird up", or that log in by themselves.
+	loggedIn map[string]bool
+	host     []collision.Claim
+	calls    []string
+	locked   bool
+	log      []string
+	owners   map[string]int
+
+	// hooks inject failures.
+	versionErr, upErr, claimErr error
+	dnsProblem                  string
+	startErr                    map[platform.Unit]error
+	onUp                        func(ctx context.Context, profile string) error
+	onStart                     func(unit platform.Unit)
+	onStatus                    func(profile string, s *netbird.Status)
+	noInterface                 bool
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	paths := platform.NewPaths(t.TempDir())
+	w := &world{
+		t: t, paths: paths,
+		networks: map[string]*network{
+			"a": {overlay: "100.71.0.5/16", routes: []netbird.Network{{ID: "lan-a", Range: "192.168.71.0/24", Selected: true}}},
+			"b": {overlay: "100.72.0.5/16", routes: []netbird.Network{{ID: "lan-b", Range: "192.168.72.0/24", Selected: true}}},
+		},
+		units:    map[platform.Unit]platform.ActiveState{},
+		loggedIn: map[string]bool{},
+		startErr: map[platform.Unit]error{},
+		owners:   map[string]int{},
+		host: []collision.Claim{{
+			Prefix: netip.MustParsePrefix("10.1.2.0/24"), Kind: collision.KindInterface, Interface: "eth0", Label: "local LAN",
+		}},
+	}
+	store := registry.New(paths)
+	w.m = &Manager{
+		Paths: paths, Store: store, Service: w, HostNet: w, DNS: w, NetBird: w,
+		Daemon: func(profile string) Daemon { return daemon{w, profile} },
+		Resolve: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+		},
+		Lock: w.lock,
+		Timing: Timing{
+			Poll: time.Millisecond, Stable: 2 * time.Millisecond, StableTimeout: 80 * time.Millisecond,
+			DaemonTimeout: 80 * time.Millisecond, ConnectTimeout: 80 * time.Millisecond, LoginTimeout: time.Second,
+		},
+		Log: func(format string, args ...any) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.log = append(w.log, fmt.Sprintf(format, args...))
+		},
+	}
+	reg := &registry.Registry{}
+	for _, name := range []string{"a", "b"} {
+		if _, err := reg.Add(name, "https://"+name+".test"); err != nil {
+			t.Fatal(err)
+		}
+		w.writeKey(name)
+	}
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func (w *world) writeKey(profile string) {
+	if err := registry.WriteFile(w.paths.SetupKey(profile), []byte("KEY\n"), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) removeKey(profile string) {
+	if err := os.Remove(w.paths.SetupKey(profile)); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) record(format string, args ...any) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls = append(w.calls, fmt.Sprintf(format, args...))
+}
+
+func unitName(u platform.Unit) string {
+	if u.Probe {
+		return "probe " + u.Profile
+	}
+	return "unit " + u.Profile
+}
+
+// lock does not wait: the fake gate runs inside of Start, so a command that
+// holds the lock during a start would block it for ever on a real system.
+func (w *world) lock(ctx context.Context, _ func()) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.locked {
+		return nil, errors.New("the lock is held")
+	}
+	w.locked = true
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.locked = false
+	}, nil
+}
+
+func (w *world) state(u platform.Unit) platform.ActiveState {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if s, ok := w.units[u]; ok {
+		return s
+	}
+	return platform.StateInactive
+}
+
+func (w *world) setState(u platform.Unit, s platform.ActiveState) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.units[u] = s
+}
+
+func (w *world) Install(context.Context, string) error          { return nil }
+func (w *world) Uninstall(context.Context) error                { return nil }
+func (w *world) SetEnabled(context.Context, string, bool) error { return nil }
+
+func (w *world) Start(ctx context.Context, u platform.Unit) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w.record("start %s", unitName(u))
+	if err := w.startErr[u]; err != nil {
+		return err
+	}
+	if w.onStart != nil {
+		w.onStart(u)
+	}
+	if !u.Probe {
+		if err := w.m.Gate(context.WithoutCancel(ctx), u.Profile); err != nil {
+			// As systemd does for a unit that the gate skips.
+			return w.m.Release(u.Profile)
+		}
+	}
+	w.setState(u, platform.StateActive)
+	return nil
+}
+
+func (w *world) Stop(ctx context.Context, u platform.Unit) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w.state(u) == platform.StateInactive {
+		return nil
+	}
+	w.record("stop %s", unitName(u))
+	w.setState(u, platform.StateInactive)
+	if !u.Probe {
+		return w.m.Release(u.Profile)
+	}
+	return nil
+}
+
+func (w *world) State(_ context.Context, u platform.Unit) (platform.UnitState, error) {
+	return platform.UnitState{Active: w.state(u)}, nil
+}
+
+func (w *world) Claims(_ context.Context, exclude []string) ([]collision.Claim, error) {
+	claims := slices.Clone(w.host)
+	for name, n := range w.networks {
+		iface := "wt-" + name
+		if w.noInterface || w.state(platform.Unit{Profile: name}) != platform.StateActive || slices.Contains(exclude, iface) {
+			continue
+		}
+		claims = append(claims, collision.Claim{
+			Prefix: netip.MustParsePrefix(n.overlay).Masked(), Kind: collision.KindOverlay, Interface: iface,
+		})
+	}
+	return claims, nil
+}
+
+func (w *world) Check(context.Context) ([]platform.Problem, error) {
+	if w.dnsProblem != "" {
+		return []platform.Problem{{Summary: w.dnsProblem, Fatal: true}}, nil
+	}
+	return nil, nil
+}
+
+func (w *world) CheckVersion(context.Context) error { return w.versionErr }
+
+func (w *world) Up(ctx context.Context, o netbird.UpOptions) error {
+	profile := strings.TrimPrefix(o.Interface, "wt-")
+	w.record("netbird up %s key=%v", profile, o.SetupKeyFile != "")
+	if w.onUp != nil {
+		if err := w.onUp(ctx, profile); err != nil {
+			return err
+		}
+	}
+	if w.upErr != nil {
+		return w.upErr
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.loggedIn[profile] = true
+	return nil
+}
+
+func (w *world) ClaimOwner(_ context.Context, socket string, uid int) error {
+	w.record("claim owner %d", uid)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.owners[socket] = uid
+	return w.claimErr
+}
+
+type daemon struct {
+	w       *world
+	profile string
+}
+
+func (d daemon) Status(context.Context) (netbird.Status, error) {
+	w := d.w
+	if w.state(platform.Unit{Profile: d.profile}) != platform.StateActive &&
+		w.state(platform.Unit{Profile: d.profile, Probe: true}) != platform.StateActive {
+		return netbird.Status{}, errors.New("no socket")
+	}
+	w.mu.Lock()
+	logged := w.loggedIn[d.profile]
+	w.mu.Unlock()
+	s := netbird.Status{Status: netbird.StatusNeedsLogin}
+	if logged {
+		n := w.networks[d.profile]
+		s = netbird.Status{Status: netbird.StatusConnected, FullStatus: &netbird.FullStatus{
+			ManagementState:  netbird.Endpoint{URL: "https://" + d.profile + ".test"},
+			LocalPeer:        netbird.LocalPeer{IP: n.overlay},
+			NetworksRevision: 1,
+		}}
+	}
+	if w.onStatus != nil {
+		w.onStatus(d.profile, &s)
+	}
+	return s, nil
+}
+
+func (d daemon) Networks(context.Context) ([]netbird.Network, error) {
+	d.w.mu.Lock()
+	defer d.w.mu.Unlock()
+	return slices.Clone(d.w.networks[d.profile].routes), nil
+}
+
+func (d daemon) DeselectNetworks(_ context.Context, ids []string) error {
+	d.w.record("deselect %s %s", d.profile, strings.Join(ids, ","))
+	d.w.mu.Lock()
+	defer d.w.mu.Unlock()
+	routes := d.w.networks[d.profile].routes
+	for i := range routes {
+		if slices.Contains(ids, routes[i].ID) {
+			routes[i].Selected = false
+		}
+	}
+	return nil
+}

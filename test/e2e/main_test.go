@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,12 +22,37 @@ const reachTimeout = 45 * time.Second
 // env is what all tests share. TestMain sets it once.
 var env *lab.Lab
 
+// binary is the multibird program that the tests install in their hosts.
+var binary string
+
 func TestMain(m *testing.M) {
-	if err := setup(); err != nil {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "multibird-e2e-")
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
-		os.Exit(1)
+		return 1
 	}
-	m.Run()
+	defer func() { _ = os.RemoveAll(dir) }()
+	binary = filepath.Join(dir, "multibird")
+	if err := errors.Join(build(context.Background(), binary), setup()); err != nil {
+		fmt.Fprintln(os.Stderr, "e2e:", err)
+		return 1
+	}
+	return m.Run()
+}
+
+// build makes a static binary: it runs on the Fedora host of the lab.
+func build(ctx context.Context, out string) error {
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", out, "../../cmd/multibird") //nolint:gosec // out is a temporary file of the tests.
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build multibird: %w", err)
+	}
+	return nil
 }
 
 func setup() error {

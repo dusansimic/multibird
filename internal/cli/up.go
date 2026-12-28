@@ -1,0 +1,141 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+
+	"github.com/spf13/cobra"
+
+	"github.com/dusansimic/multibird/internal/lifecycle"
+)
+
+// namedOrAll accepts profile names or --all.
+func namedOrAll(all *bool) cobra.PositionalArgs {
+	return func(_ *cobra.Command, args []string) error {
+		if *all == (len(args) > 0) {
+			return errors.New("name one or more profiles, or use --all")
+		}
+		return nil
+	}
+}
+
+func (a *app) upCommand() *cobra.Command {
+	var all, strict bool
+	var skip, allow []string
+	var overlaps []netip.Prefix
+	cmd := &cobra.Command{
+		Use:   "up <name>... | --all",
+		Short: "Check the networks of profiles, then start them",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := namedOrAll(&all)(cmd, args); err != nil {
+				return err
+			}
+			if (len(skip) > 0 || len(allow) > 0) && len(args) != 1 {
+				return errors.New("--skip-route and --allow-overlap need exactly one profile")
+			}
+			overlaps = nil
+			for _, s := range allow {
+				p, err := netip.ParsePrefix(s)
+				if err != nil {
+					return fmt.Errorf("--allow-overlap %q: use a network such as 192.168.1.0/24", s)
+				}
+				overlaps = append(overlaps, p.Masked())
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			m, _, err := a.manager()
+			if err != nil {
+				return err
+			}
+			names, err := allOrNamed(cmd.Context(), m, all, args)
+			if err != nil {
+				return err
+			}
+			options := lifecycle.UpOptions{
+				Login: a.login(), SkipRoutes: skip, AllowOverlaps: overlaps, Strict: strict,
+			}
+			// One profile after the other: each one is checked against those
+			// that started before it. A failure does not stop them.
+			var errs []error
+			for _, name := range names {
+				res, err := m.Up(cmd.Context(), name, options)
+				if printErr := a.printUp(res, err != nil); printErr != nil {
+					return printErr
+				}
+				if err != nil {
+					errs = append(errs, err)
+				}
+				if cmd.Context().Err() != nil {
+					break
+				}
+			}
+			return errors.Join(errs...)
+		},
+	}
+	cmd.Flags().BoolVar(&all, "all", false, "start all profiles")
+	cmd.Flags().StringSliceVar(&skip, "skip-route", nil, "do not use this network ID of the profile (the profile keeps this)")
+	cmd.Flags().StringSliceVar(&allow, "allow-overlap", nil, "accept collisions in this network (the profile keeps this)")
+	cmd.Flags().BoolVar(&strict, "strict", false, "block a route that has a smaller host network in it")
+	return needsRoot(cmd)
+}
+
+func (a *app) printUp(res lifecycle.UpResult, failed bool) error {
+	if res.Report != nil {
+		if err := a.printReport(*res.Report); err != nil {
+			return err
+		}
+	}
+	if failed {
+		return nil
+	}
+	name := res.Profile.Name
+	if res.AlreadyRunning {
+		_, err := fmt.Fprintf(a.stdout, "%s: runs already, nothing changed\n", name)
+		return err
+	}
+	address := ""
+	if full := res.Status.FullStatus; full != nil {
+		address = ", address " + full.LocalPeer.IP
+	}
+	_, err := fmt.Fprintf(a.stdout, "%s: connected%s, interface %s\n", name, address, res.Profile.Interface())
+	return err
+}
+
+func (a *app) downCommand() *cobra.Command {
+	var all bool
+	cmd := &cobra.Command{
+		Use:   "down <name>... | --all",
+		Short: "Stop profiles",
+		Args:  namedOrAll(&all),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			m, _, err := a.manager()
+			if err != nil {
+				return err
+			}
+			names, err := allOrNamed(cmd.Context(), m, all, args)
+			if err != nil {
+				return err
+			}
+			var errs []error
+			for _, name := range names {
+				wasRunning, err := m.Down(cmd.Context(), name)
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				message := "stopped"
+				if !wasRunning {
+					message = "was not running"
+				}
+				if _, err := fmt.Fprintf(a.stdout, "%s: %s\n", name, message); err != nil {
+					return err
+				}
+			}
+			return errors.Join(errs...)
+		},
+	}
+	cmd.Flags().BoolVar(&all, "all", false, "stop all profiles")
+	return needsRoot(cmd)
+}

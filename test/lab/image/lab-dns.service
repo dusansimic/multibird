@@ -1,13 +1,21 @@
 [Unit]
 Description=Give systemd-resolved the DNS server of the lab network
-After=systemd-resolved.service
-Requires=systemd-resolved.service
+# The restart below must not stop this unit, so it is "Wants", not "Requires".
+Wants=systemd-resolved.service
+After=systemd-resolved.service dbus.service
 Before=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# systemd-resolved starts before the D-Bus daemon. On a busy computer it then
+# sometimes never answers on the bus, and resolvectl fails. A restart after the
+# start of the bus prevents this.
+ExecStartPre=/usr/bin/systemctl restart systemd-resolved.service
 ExecStart=/usr/local/libexec/lab-dns
+Restart=on-failure
+RestartSec=200ms
 
 [Install]
 WantedBy=multi-user.target

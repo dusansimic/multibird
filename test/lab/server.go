@@ -15,8 +15,8 @@ const startTimeout = 60 * time.Second
 // serverReady is the log line after which a management server is usable.
 const serverReady = "Signal server registered"
 
-// startNetwork starts the management server and the routing peer of a network,
-// and routes the LAN of the peer into the network.
+// startNetwork starts the management server of a network. If the network has a
+// routing peer, it also starts it and routes its LAN into the network.
 func (l *Lab) startNetwork(ctx context.Context, n Network) (networkState, error) {
 	var ns networkState
 	if err := l.startServer(ctx, n); err != nil {
@@ -29,13 +29,16 @@ func (l *Lab) startNetwork(ctx context.Context, n Network) (networkState, error)
 	if err := l.setRange(ctx, n, ns, n.Overlay); err != nil {
 		return ns, err
 	}
+	if !n.routed() {
+		return ns, nil
+	}
 	if ns.SetupKey, err = l.createSetupKey(ctx, n, ns.Token); err != nil {
 		return ns, err
 	}
 	if err := l.startRouter(ctx, n, ns); err != nil {
 		return ns, err
 	}
-	if _, err := l.createRoute(ctx, n, ns.Token, "lan-"+n.Name, n.LAN); err != nil {
+	if _, err := l.createRoute(ctx, n, ns.Token, "lan-"+n.Name, n.LAN, ""); err != nil {
 		return ns, err
 	}
 	return ns, nil

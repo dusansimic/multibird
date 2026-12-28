@@ -78,6 +78,15 @@ func (h *Host) Exec(ctx context.Context, args ...string) (string, error) {
 	return podman(ctx, nil, append(full, args...)...)
 }
 
+// ExecInput is Exec with a standard input.
+func (h *Host) ExecInput(ctx context.Context, input string, args ...string) (string, error) {
+	full := append([]string{"exec", "--interactive", h.name}, cleanEnv()...)
+	return podman(ctx, strings.NewReader(input), append(full, args...)...)
+}
+
+// Hostname is the name of the host, which is also its peer name in NetBird.
+func (h *Host) Hostname() string { return h.hostname }
+
 // Copy copies a file from this computer into the host.
 func (h *Host) Copy(ctx context.Context, src, dst string) error {
 	if _, err := podman(ctx, nil, "cp", src, h.name+":"+dst); err != nil {

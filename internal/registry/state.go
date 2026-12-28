@@ -1,0 +1,110 @@
+package registry
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"time"
+
+	"github.com/dusansimic/multibird/internal/collision"
+)
+
+// Networks is the content of a snapshot or claim file: the networks of one
+// profile at one time.
+type Networks struct {
+	Version   int               `json:"version"`
+	Profile   string            `json:"profile"`
+	Interface string            `json:"interface"`
+	Time      time.Time         `json:"time"`
+	Claims    []collision.Claim `json:"claims"`
+}
+
+// Rejection tells why the start gate did not permit a start.
+type Rejection struct {
+	Version int       `json:"version"`
+	Time    time.Time `json:"time"`
+	Reason  string    `json:"reason"`
+	// Collision is true if the networks collide, and false after an error.
+	Collision bool `json:"collision"`
+}
+
+// NewNetworks describes the networks of a profile at this time.
+func NewNetworks(profile string, claims []collision.Claim) Networks {
+	return Networks{
+		Version: Version, Profile: profile, Interface: InterfaceName(profile),
+		Time: time.Now().UTC(), Claims: claims,
+	}
+}
+
+// Snapshot returns the last known networks of a profile. The error is
+// fs.ErrNotExist if there are none.
+func (s *Store) Snapshot(profile string) (Networks, error) {
+	return s.readNetworks(s.paths.Snapshot(profile), profile)
+}
+
+// SaveSnapshot keeps the networks of a profile for the start gate and for
+// checks of other profiles.
+func (s *Store) SaveSnapshot(n Networks) error {
+	return writeJSON(s.paths.Snapshot(n.Profile), n)
+}
+
+// Claim returns the networks of a profile that starts or runs. The error is
+// fs.ErrNotExist if there is none.
+func (s *Store) Claim(profile string) (Networks, error) {
+	return s.readNetworks(s.paths.Claim(profile), profile)
+}
+
+// SaveClaim reserves the networks of a profile that starts or runs.
+func (s *Store) SaveClaim(n Networks) error {
+	return writeJSON(s.paths.Claim(n.Profile), n)
+}
+
+// RemoveClaim removes the claim of a profile, if it has one.
+func (s *Store) RemoveClaim(profile string) error {
+	return remove(s.paths.Claim(profile))
+}
+
+// Rejection returns why the last start of a profile was not permitted. The
+// error is fs.ErrNotExist if it was permitted.
+func (s *Store) Rejection(profile string) (Rejection, error) {
+	var r Rejection
+	err := readJSON(s.paths.Rejection(profile), &r)
+	return r, err
+}
+
+// SaveRejection records why a start was not permitted.
+func (s *Store) SaveRejection(profile string, r Rejection) error {
+	r.Version = Version
+	r.Time = time.Now().UTC()
+	return writeJSON(s.paths.Rejection(profile), r)
+}
+
+// RemoveRejection removes the record, if there is one.
+func (s *Store) RemoveRejection(profile string) error {
+	return remove(s.paths.Rejection(profile))
+}
+
+func (s *Store) readNetworks(path, profile string) (Networks, error) {
+	var n Networks
+	if err := readJSON(path, &n); err != nil {
+		return Networks{}, err
+	}
+	// The check trusts the claims to belong to this profile.
+	if n.Profile != profile {
+		return Networks{}, fmt.Errorf("read %s: it is for the profile %q", path, n.Profile)
+	}
+	for _, c := range n.Claims {
+		if c.Profile != profile {
+			return Networks{}, fmt.Errorf("read %s: a claim is for the profile %q", path, c.Profile)
+		}
+	}
+	return n, nil
+}
+
+func remove(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove: %w", err)
+	}
+	return nil
+}

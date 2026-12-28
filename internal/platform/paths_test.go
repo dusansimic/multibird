@@ -18,6 +18,7 @@ func TestPaths(t *testing.T) {
 		for got, want := range map[string]string{
 			p.Binary():        "usr/local/bin/multibird",
 			p.EmptyDir():      "usr/local/libexec/multibird/empty",
+			p.WrapperDir():    "usr/local/libexec/multibird/bin",
 			p.UnitDir():       "etc/systemd/system",
 			p.Registry():      "etc/multibird/profiles.json",
 			p.ProfileDir("a"): "var/lib/multibird/profiles/a",

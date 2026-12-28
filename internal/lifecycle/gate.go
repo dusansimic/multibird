@@ -1,0 +1,84 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+
+	"github.com/dusansimic/multibird/internal/collision"
+	"github.com/dusansimic/multibird/internal/registry"
+)
+
+// Gate decides if the unit of a profile can start, and reserves its networks if
+// it can. It compares the last snapshot with the host and with the claims of the
+// other profiles. It starts no programs, because the units have an empty PATH.
+//
+// Every error means that the unit must not start.
+func (m *Manager) Gate(ctx context.Context, name string) (err error) {
+	// The reason becomes part of a path, so it must be a name first.
+	if err := registry.ValidateName(name); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		err = errors.Join(err, m.Store.SaveRejection(name, registry.Rejection{
+			Reason: err.Error(), Collision: errors.Is(err, ErrCollision),
+		}))
+	}()
+
+	l := &lock{m: m}
+	if err := l.acquire(ctx); err != nil {
+		return err
+	}
+	defer l.release()
+
+	reg, p, err := m.profile(name)
+	if err != nil {
+		return err
+	}
+	snapshot, err := m.Store.Snapshot(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("there is no snapshot of the networks of profile %s: run multibird up %s", name, name)
+	}
+	if err != nil {
+		return err
+	}
+	// Only profiles that start or run can stop this start.
+	var others []collision.Claim
+	for _, other := range reg.Names() {
+		if other == name {
+			continue
+		}
+		claim, err := m.Store.Claim(other)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		others = append(others, claim.Claims...)
+	}
+	report, err := m.compare(ctx, p, snapshot.Claims, others, collision.Options{})
+	if err != nil {
+		return err
+	}
+	if blocked(report) {
+		return fmt.Errorf("%w\n%s", ErrCollision, text(report))
+	}
+	if err := m.Store.SaveClaim(registry.NewNetworks(name, snapshot.Claims)); err != nil {
+		return err
+	}
+	return m.Store.RemoveRejection(name)
+}
+
+// Release removes the claim of a profile whose unit stopped. It takes no lock:
+// a command that holds the lock can wait for the unit to stop.
+func (m *Manager) Release(name string) error {
+	if err := registry.ValidateName(name); err != nil {
+		return err
+	}
+	return m.Store.RemoveClaim(name)
+}

@@ -3,39 +3,113 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/spf13/cobra"
 )
 
+// rootAnnotation marks a command that changes the system. It runs again through
+// sudo if a normal user starts it.
+const rootAnnotation = "multibird/root"
+
 // Execute runs the command line and returns the process exit code.
 func Execute(ctx context.Context, version string, args []string, stdout, stderr io.Writer) int {
-	root := newRootCommand(version)
-	root.SetArgs(args)
-	root.SetOut(stdout)
-	root.SetErr(stderr)
-
-	if err := root.ExecuteContext(ctx); err != nil {
-		_, _ = fmt.Fprintln(stderr, "multibird:", err)
-		return 1
-	}
-
-	return 0
+	return newApp(stdout, stderr).execute(ctx, version, args)
 }
 
-func newRootCommand(version string) *cobra.Command {
+// app has what the commands need from the outside.
+type app struct {
+	stdout, stderr io.Writer
+	// root is the directory below which all files of multibird are. Empty is
+	// the real system.
+	root       string
+	euid       func() int
+	sudo       func(args []string) error
+	isTerminal func(io.Writer) bool
+	noColor    bool
+	// started is true after the arguments of a command are accepted.
+	started bool
+}
+
+func newApp(stdout, stderr io.Writer) *app {
+	return &app{stdout: stdout, stderr: stderr, euid: os.Geteuid, sudo: execSudo, isTerminal: isTerminal}
+}
+
+func (a *app) execute(ctx context.Context, version string, args []string) int {
+	root := a.command(version, args) //nolint:contextcheck // the commands get ctx from ExecuteContext, through cmd.Context
+	root.SetArgs(args)
+	root.SetOut(a.stdout)
+	root.SetErr(a.stderr)
+
+	err := root.ExecuteContext(ctx)
+	if err == nil {
+		return exitOK
+	}
+	// An error before the command started is a wrong use of multibird.
+	if !a.started {
+		err = usageError{err}
+	}
+	var status statusError
+	switch {
+	case errors.As(err, &status):
+		// The command that exec ran wrote its own message.
+	case ctx.Err() != nil:
+		_, _ = fmt.Fprintln(a.stderr, "multibird: interrupted")
+	default:
+		_, _ = fmt.Fprintln(a.stderr, "multibird:", err)
+	}
+	return exitCode(err)
+}
+
+func (a *app) command(version string, args []string) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "multibird",
 		Short:         "Run many NetBird profiles at the same time",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			a.started = true
+			if cmd.Annotations[rootAnnotation] == "" || a.euid() == 0 {
+				return nil
+			}
+			if a.noColor || os.Getenv("NO_COLOR") != "" {
+				// sudo does not keep the variable.
+				args = append([]string{"--no-color"}, args...)
+			}
+			if err := a.sudo(args); err != nil {
+				return err
+			}
+			// sudo replaces this process. If it returns, the command is done.
+			return statusError(exitOK)
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
 	}
-	root.AddCommand(newVersionCommand(version))
-
+	root.PersistentFlags().BoolVar(&a.noColor, "no-color", false, "do not use colors")
+	root.AddCommand(
+		a.installCommand(),
+		a.uninstallCommand(),
+		a.addCommand(),
+		a.upCommand(),
+		a.downCommand(),
+		a.checkCommand(),
+		a.listCommand(),
+		a.statusCommand(),
+		a.execCommand(),
+		a.gateCommand(),
+		a.releaseCommand(),
+		newVersionCommand(version),
+	)
 	return root
+}
+
+// needsRoot marks a command.
+func needsRoot(cmd *cobra.Command) *cobra.Command {
+	cmd.Annotations = map[string]string{rootAnnotation: "true"}
+	return cmd
 }

@@ -1,0 +1,23 @@
+[Unit]
+Description=NetBird profile %i, dry run without a network interface (multibird)
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+Conflicts=multibird@%i.service
+
+[Service]
+ExecStart={{.Netbird}} service run --log-file console --log-level info \
+  --daemon-addr unix://{{.RunDir}}/netbird.sock \
+  --enable-json-socket --json-socket unix://{{.RunDir}}/http.sock
+Environment=NB_STATE_DIR={{.StateDir}}
+Environment=NB_RUNTIME_DIR={{.RunDir}}
+Environment=NB_NFTABLES_TABLE=netbird-%i
+Environment=NB_USE_NETSTACK_MODE=true
+Environment=NB_NETSTACK_SKIP_PROXY=true
+Environment=NB_DISABLE_SSH_CONFIG=true
+Environment=SYSTEMD_UNIT=multibird@%i
+# Empty directory. It hides iptables, so NetBird must use nftables.
+Environment=PATH={{.EmptyDir}}
+StateDirectory=multibird/profiles/%i
+StateDirectoryMode=0700
+RuntimeDirectory=multibird/%i
+Restart=no

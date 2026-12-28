@@ -4,12 +4,18 @@ FROM docker.io/netbirdio/netbird:0.85.2 AS netbird
 FROM registry.fedoraproject.org/fedora:44
 RUN dnf -y -q --setopt=install_weak_deps=False install \
         systemd systemd-resolved dbus-broker util-linux iproute iputils \
-        nftables iptables-nft bind-utils curl procps-ng \
+        nftables iptables-nft bind-utils curl procps-ng sudo \
     && dnf -q clean all
 COPY --from=netbird /usr/local/bin/netbird /usr/bin/netbird
 COPY resolved-rootless.conf /etc/systemd/system/systemd-resolved.service.d/
 COPY lab-dns.service /etc/systemd/system/
 COPY lab-dns /usr/local/libexec/lab-dns
+# tester is a user with sudo, for the tests of commands without root. other has
+# no rights.
+RUN useradd --uid 1000 tester \
+    && useradd --uid 1001 other \
+    && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester \
+    && chmod 0440 /etc/sudoers.d/tester
 # lab-empty is a PATH that hides iptables, so that NetBird uses nftables.
 RUN chmod 0755 /usr/local/libexec/lab-dns \
     && mkdir -p /usr/local/libexec/lab-empty \

@@ -30,14 +30,35 @@ func (l *Lab) CreateRoute(ctx context.Context, n Network, name string, cidr neti
 	if err != nil {
 		return "", err
 	}
-	return l.createRoute(ctx, n, ns.Token, name, cidr)
+	return l.createRoute(ctx, n, ns.Token, name, cidr, "")
 }
 
-func (l *Lab) createRoute(ctx context.Context, n Network, token, name string, cidr netip.Prefix) (string, error) {
+// createRoute routes cidr for the peers of the group, or for all peers if group
+// is empty.
+func (l *Lab) createRoute(ctx context.Context, n Network, token, name string, cidr netip.Prefix, group string) (string, error) {
 	router, err := l.router(ctx, n, token)
 	if err != nil {
 		return "", err
 	}
+	if group == "" {
+		if group, err = l.groupAll(ctx, n, token); err != nil {
+			return "", err
+		}
+	}
+
+	var created route
+	request := map[string]any{
+		"network_id": name, "description": "lab", "enabled": true, "peer": router.ID,
+		"network": cidr.String(), "metric": 9999, "masquerade": true,
+		"groups": []string{group}, "keep_route": false,
+	}
+	if err := l.call(ctx, n, token, "POST", "/routes", request, &created); err != nil {
+		return "", fmt.Errorf("create route %s: %w", cidr, err)
+	}
+	return created.ID, nil
+}
+
+func (l *Lab) groupAll(ctx context.Context, n Network, token string) (string, error) {
 	var groups []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -45,26 +66,12 @@ func (l *Lab) createRoute(ctx context.Context, n Network, token, name string, ci
 	if err := l.call(ctx, n, token, "GET", "/groups", nil, &groups); err != nil {
 		return "", fmt.Errorf("list groups: %w", err)
 	}
-	var all string
 	for _, g := range groups {
 		if g.Name == "All" {
-			all = g.ID
+			return g.ID, nil
 		}
 	}
-	if all == "" {
-		return "", errors.New(`no group "All"`)
-	}
-
-	var created route
-	request := map[string]any{
-		"network_id": name, "description": "lab", "enabled": true, "peer": router.ID,
-		"network": cidr.String(), "metric": 9999, "masquerade": true,
-		"groups": []string{all}, "keep_route": false,
-	}
-	if err := l.call(ctx, n, token, "POST", "/routes", request, &created); err != nil {
-		return "", fmt.Errorf("create route %s: %w", cidr, err)
-	}
-	return created.ID, nil
+	return "", errors.New(`no group "All"`)
 }
 
 // DeleteRoute deletes a route that CreateRoute returned.
@@ -127,21 +134,30 @@ func (l *Lab) CreateSetupKey(ctx context.Context, n Network) (string, error) {
 }
 
 func (l *Lab) createSetupKey(ctx context.Context, n Network, token string) (string, error) {
-	var created struct {
-		Key string `json:"key"`
-	}
+	created, err := l.newSetupKey(ctx, n, token, []string{})
+	return created.Key, err
+}
+
+type setupKey struct {
+	ID  string `json:"id"`
+	Key string `json:"key"`
+}
+
+// newSetupKey makes a reusable key. Its peers join the groups.
+func (l *Lab) newSetupKey(ctx context.Context, n Network, token string, groups []string) (setupKey, error) {
+	var created setupKey
 	const thirtyDays = 30 * 24 * 60 * 60
 	request := map[string]any{
 		"name": "lab", "type": "reusable", "expires_in": thirtyDays,
-		"auto_groups": []string{}, "usage_limit": 0,
+		"auto_groups": groups, "usage_limit": 0,
 	}
 	if err := l.call(ctx, n, token, "POST", "/setup-keys", request, &created); err != nil {
-		return "", fmt.Errorf("create setup key: %w", err)
+		return created, fmt.Errorf("create setup key: %w", err)
 	}
 	if created.Key == "" {
-		return "", errors.New("create setup key: no key in the response")
+		return created, errors.New("create setup key: no key in the response")
 	}
-	return created.Key, nil
+	return created, nil
 }
 
 func (l *Lab) peers(ctx context.Context, n Network, token string) ([]peer, error) {
@@ -177,9 +193,21 @@ func (l *Lab) RouterIP(ctx context.Context, n Network) (netip.Addr, error) {
 	return p.IP, nil
 }
 
+// PingFromRouter sends one ping from the routing peer of a network. It reports
+// whether a reply arrived.
+func (l *Lab) PingFromRouter(ctx context.Context, n Network, addr netip.Addr) (bool, error) {
+	args := append([]string{"exec", l.peerName(n)}, cleanEnv()...)
+	_, err := podman(ctx, nil, append(args, "ping", "-c1", "-W1", "-q", addr.String())...)
+	var exit *ExitError
+	if errors.As(err, &exit) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // deletePeers removes the peers with this name from all networks.
 func (l *Lab) deletePeers(ctx context.Context, name string) error {
-	for _, n := range Networks() {
+	for _, n := range servers() {
 		ns, err := l.networkState(n)
 		if err != nil {
 			return err
@@ -214,6 +242,9 @@ func (l *Lab) checkNetwork(ctx context.Context, n Network) error {
 	settings, _ := acc["settings"].(map[string]any)
 	if got := settings["network_range"]; got != n.Overlay.String() {
 		return fmt.Errorf("network range is %v, want %s", got, n.Overlay)
+	}
+	if !n.routed() {
+		return nil
 	}
 	router, err := l.router(ctx, n, ns.Token)
 	if err != nil {

@@ -36,12 +36,16 @@ const (
 type UnitState struct {
 	Active  ActiveState
 	Enabled bool
+	// Result tells why the unit is not active, for example "exec-condition" if
+	// the start gate skipped it.
+	Result string
 }
 
 // Service controls the daemons of the profiles.
 type Service interface {
-	// Install writes the unit definitions. Uninstall removes them.
-	Install(ctx context.Context) error
+	// Install writes the unit definitions. They run the NetBird program at the
+	// path netbird. Uninstall removes them.
+	Install(ctx context.Context, netbird string) error
 	Uninstall(ctx context.Context) error
 	// Start can return nil also if the start gate skipped the unit. Read the
 	// state after it.

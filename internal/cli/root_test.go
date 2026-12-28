@@ -17,8 +17,8 @@ func TestExecute(t *testing.T) {
 	}{
 		{name: "version from the linker", args: []string{"version"}, wantStdout: "multibird v1.2.3\n"},
 		{name: "no arguments shows help", args: nil, wantStdout: "Usage:"},
-		{name: "unknown command", args: []string{"nope"}, wantCode: 1, wantStderr: "unknown command"},
-		{name: "unexpected argument", args: []string{"version", "extra"}, wantCode: 1, wantStderr: "multibird:"},
+		{name: "unknown command", args: []string{"nope"}, wantCode: 2, wantStderr: "unknown command"},
+		{name: "unexpected argument", args: []string{"version", "extra"}, wantCode: 2, wantStderr: "multibird:"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

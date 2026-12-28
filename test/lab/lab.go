@@ -52,8 +52,21 @@ func NetworkA() Network { return newNetwork("a", 71) }
 // NetworkB returns the second network of the lab.
 func NetworkB() Network { return newNetwork("b", 72) }
 
-// Networks returns all networks of the lab.
+// NetworkC has its own server and the same overlay range as network A. It has
+// no routing peer and no LAN. It is for tests of a collision between two
+// overlay ranges: a change of the range of A or B would disturb other tests.
+func NetworkC() Network {
+	return Network{Name: "c", Overlay: NetworkA().Overlay}
+}
+
+// Networks returns the networks of the lab that have a routing peer.
 func Networks() []Network { return []Network{NetworkA(), NetworkB()} }
+
+// servers returns all networks with a management server.
+func servers() []Network { return append(Networks(), NetworkC()) }
+
+// routed reports whether the network has a routing peer with a LAN.
+func (n Network) routed() bool { return n.LAN.IsValid() }
 
 func newNetwork(name string, n byte) Network {
 	// The LAN address is unusual on purpose: a ping must not be able to reach
@@ -170,7 +183,7 @@ func (l *Lab) Up(ctx context.Context) error {
 		return fmt.Errorf("start API helper: %w", err)
 	}
 
-	networks := Networks()
+	networks := servers()
 	states := make([]networkState, len(networks))
 	errs := make([]error, len(networks))
 	var wg sync.WaitGroup
@@ -210,8 +223,11 @@ func (l *Lab) buildImage(ctx context.Context) error {
 // check returns nil if the lab works, or the reason why it does not.
 func (l *Lab) check(ctx context.Context) error {
 	names := []string{l.apiName()}
-	for _, n := range Networks() {
-		names = append(names, l.serverName(n), l.peerName(n))
+	for _, n := range servers() {
+		names = append(names, l.serverName(n))
+		if n.routed() {
+			names = append(names, l.peerName(n))
+		}
 	}
 	for _, name := range names {
 		ok, err := running(ctx, name)
@@ -222,7 +238,7 @@ func (l *Lab) check(ctx context.Context) error {
 			return fmt.Errorf("container %s does not run", name)
 		}
 	}
-	for _, n := range Networks() {
+	for _, n := range servers() {
 		if err := l.checkNetwork(ctx, n); err != nil {
 			return fmt.Errorf("network %s: %w", n.Name, err)
 		}
