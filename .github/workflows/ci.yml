@@ -1,0 +1,107 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The language server is only for editors.
+  MISE_DISABLE_TOOLS: go:golang.org/x/tools/gopls
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The repository uses SHA-256 object names: needs checkout 6.0.3 or later.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.12
+      - run: mise run lint
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.12
+      # The HostNet tests make their own network namespace. Ubuntu does not
+      # permit this to unprivileged programs unless it is turned on.
+      - name: Permit unprivileged network namespaces
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe -a dummy bridge wireguard
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: mise run test
+        env:
+          # A skipped namespace test must not pass without notice.
+          MULTIBIRD_REQUIRE_NETNS: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # On Linux, the tests must run with the race detector, which needs
+          # cgo. Without this, a missing C compiler turns it off without notice.
+          # An empty value is the default of Go.
+          CGO_ENABLED: ${{ runner.os == 'Linux' && '1' || '' }}
+
+  cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.12
+      - run: mise run cross
+
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: e2e (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.12
+      # Rootless containers cannot load kernel modules.
+      - name: Load kernel modules
+        run: sudo modprobe -a wireguard tun dummy
+      # Each runner has its own lab.
+      - run: mise run "e2e:$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
+      - name: Show the logs of the lab
+        if: failure()
+        run: |
+          for name in $(podman ps --all --format '{{.Names}}'); do
+            echo "::group::$name"
+            podman logs --tail 100 "$name"
+            echo "::endgroup::"
+          done
+      - name: Remove the lab
+        if: always()
+        run: mise run lab:down

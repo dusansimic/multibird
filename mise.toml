@@ -1,0 +1,96 @@
+[settings]
+lockfile = true
+
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+actionlint = "1.7.12"
+# Language server for editors. CI does not install it.
+"go:golang.org/x/tools/gopls" = "0.25.0"
+
+[env]
+# Leave two cores free so that the computer stays usable.
+GOMAXPROCS = "{% if num_cpus() | int > 2 %}{{ (num_cpus() | int) - 2 }}{% else %}1{% endif %}"
+
+[tasks.build]
+description = "Build the multibird binary into bin/ (set VERSION to stamp a release)"
+run = "go build -trimpath -ldflags \"-X main.version={{ env.VERSION | default(value='') }}\" -o bin/ ./cmd/multibird"
+
+[tasks.test]
+description = "Run the unit tests (on Linux with a C compiler, also the race detector)"
+# The race detector needs cgo. Without a C compiler, Go turns cgo off.
+run = 'go test $([ "$(uname)" = Linux ] && [ "$(go env CGO_ENABLED)" = 1 ] && echo -race) ./...'
+run_windows = "go test ./..."
+
+[tasks.lint]
+description = "Lint the Go code and the workflows"
+run = ["golangci-lint run ./...", "actionlint"]
+
+[tasks.fmt]
+description = "Format the Go code"
+run = "golangci-lint fmt ./..."
+
+[tasks."cross:linux-amd64"]
+hide = true
+env = { CGO_ENABLED = "0", GOOS = "linux", GOARCH = "amd64" }
+run = ["go build ./...", "go vet -tags e2e ./..."]
+
+[tasks."cross:linux-arm64"]
+hide = true
+env = { CGO_ENABLED = "0", GOOS = "linux", GOARCH = "arm64" }
+run = ["go build ./...", "go vet -tags e2e ./..."]
+
+[tasks."cross:darwin-arm64"]
+hide = true
+env = { CGO_ENABLED = "0", GOOS = "darwin", GOARCH = "arm64" }
+run = ["go build ./...", "go vet ./..."]
+
+[tasks."cross:windows-amd64"]
+hide = true
+env = { CGO_ENABLED = "0", GOOS = "windows", GOARCH = "amd64" }
+run = ["go build ./...", "go vet ./..."]
+
+[tasks.cross]
+description = "Build and vet for each supported platform"
+# One after the other: each build already uses all permitted cores.
+run = [
+  { task = "cross:linux-amd64" },
+  { task = "cross:linux-arm64" },
+  { task = "cross:darwin-arm64" },
+  { task = "cross:windows-amd64" },
+]
+
+[tasks.check]
+description = "Lint, unit tests and cross compile"
+run = [{ task = "lint" }, { task = "test" }, { task = "cross" }]
+
+[tasks."lab:up"]
+description = "Start the test lab: two NetBird networks in rootless Podman"
+run = "go run ./test/lab/cmd up"
+
+[tasks."lab:down"]
+description = "Remove the containers, the network and the state of the lab"
+run = "go run ./test/lab/cmd down"
+
+[tasks."lab:status"]
+description = "Show the state of the lab"
+run = "go run ./test/lab/cmd status"
+
+[tasks.e2e]
+description = "Run the end-to-end tests (starts the lab if necessary)"
+run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/..."
+
+# Two shards of the end-to-end tests. They can run at the same time against the
+# same lab: "mise run e2e:1 ::: e2e:2". The second shard runs every test that is
+# not in the first one, so a new test cannot get lost. All processes together run
+# at most 8 test hosts.
+[tasks."e2e:1"]
+description = "Run the first half of the end-to-end tests"
+run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/... -run '{{ vars.e2e_shard1 }}'"
+
+[tasks."e2e:2"]
+description = "Run the second half of the end-to-end tests"
+run = "go test -tags e2e -count=1 -parallel 8 -timeout 10m ./test/e2e/... -skip '{{ vars.e2e_shard1 }}'"
+
+[vars]
+e2e_shard1 = "^(TestTwoProfiles|TestWithTheStockService|TestImportAndRemove|TestDoctorFindsAFirewallThatDrops|TestRouteEqualToLAN|TestBootWithACollision|TestConcurrentStartOfCollidingUnits|TestInterruptAndMissingLogin|TestGuardAfterAChangeOfTheNetwork)$"

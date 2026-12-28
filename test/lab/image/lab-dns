@@ -1,0 +1,16 @@
+#!/bin/sh
+# Podman mounts /etc/resolv.conf into the container. Replace the mount with the
+# stub of systemd-resolved, and send all queries to the DNS server of Podman.
+set -eu
+
+# Keep the address: the original file is not visible after a container restart.
+if [ ! -s /etc/lab-nameserver ]; then
+    awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf >/etc/lab-nameserver
+fi
+
+if mountpoint -q /etc/resolv.conf; then
+    umount /etc/resolv.conf
+fi
+ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+resolvectl dns eth0 "$(cat /etc/lab-nameserver)"
+resolvectl default-route eth0 yes

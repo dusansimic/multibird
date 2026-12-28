@@ -1,0 +1,32 @@
+[Unit]
+Description=NetBird profile %i (multibird)
+After=network-online.target systemd-resolved.service
+# The guard watches the routes while the profile runs.
+Wants=network-online.target multibird-guard.service
+
+[Service]
+ExecCondition={{.Binary}} gate %i
+ExecStart={{.Netbird}} service run --log-file console --log-level info \
+  --daemon-addr unix://{{.RunDir}}/netbird.sock \
+  --enable-json-socket --json-socket unix://{{.RunDir}}/http.sock
+ExecStopPost={{.Binary}} release %i
+Environment=NB_STATE_DIR={{.StateDir}}
+Environment=NB_RUNTIME_DIR={{.RunDir}}
+Environment=NB_NFTABLES_TABLE=netbird-%i
+Environment=NB_DISABLE_CUSTOM_ROUTING=true
+Environment=NB_DISABLE_SSH_CONFIG=true
+Environment=SYSTEMD_UNIT=multibird@%i
+# Only wrappers for iptables and ip6tables. They make NetBird use nftables, and
+# give each daemon its own rules in the tables of iptables. See the wrappers.
+Environment=PATH={{.WrapperDir}}
+StateDirectory=multibird/profiles/%i
+StateDirectoryMode=0700
+RuntimeDirectory=multibird/%i
+# The gate waits up to 60 s for another command, and then fails: systemd tries
+# again after a short time.
+TimeoutStartSec=90
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
