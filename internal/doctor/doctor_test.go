@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -69,6 +70,9 @@ func (c *computer) UDPPorts() (map[int]bool, error) { return c.ports, nil }
 // newDoctor returns a computer with the profiles a and b, without problems.
 func newDoctor(t *testing.T) (*computer, *Doctor) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the doctor reads Unix file modes, which Windows does not have")
+	}
 	paths := platform.NewPaths(t.TempDir())
 	store := registry.New(paths)
 	reg := &registry.Registry{}

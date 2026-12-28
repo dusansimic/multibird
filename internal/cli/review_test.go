@@ -111,6 +111,7 @@ func addProfile(t *testing.T, a *app, name string) {
 // Without the socket, netbird takes the socket of another daemon.
 func TestExecNeedsTheSocketOfTheProfile(t *testing.T) {
 	a, stderr, _ := testApp(t)
+	needsPlatform(t, a)
 	addProfile(t, a, "work")
 	if code := a.execute(t.Context(), "v", []string{"exec", "work", "--", "status"}); code != exitError ||
 		!strings.Contains(stderr.String(), "multibird up work") {
@@ -153,15 +154,17 @@ func TestOutputHasNoControlCharacters(t *testing.T) {
 	}
 	clean("check --json", out.String())
 
+	a.printError(errors.New("NetBird Status: " + bad))
+	clean("errors", stderr.String())
+	stderr.Reset()
+
+	needsPlatform(t, a)
 	m, _, err := a.manager()
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.Log("warning: %s", bad)
 	clean("messages", stderr.String())
-	stderr.Reset()
-	a.printError(errors.New("NetBird Status: " + bad))
-	clean("errors", stderr.String())
 }
 
 // A gate that could not take the lock must fail, so that systemd tries again.
@@ -182,6 +185,7 @@ func TestReleaseReadsTheStopResult(t *testing.T) {
 		{"exec-condition", "", false},
 	} {
 		a, stderr, _ := testApp(t)
+		needsPlatform(t, a)
 		a.euid = func() int { return 0 }
 		t.Setenv("SERVICE_RESULT", tc.result)
 		t.Setenv("EXIT_CODE", tc.code)

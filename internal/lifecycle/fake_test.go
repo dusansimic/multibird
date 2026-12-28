@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -80,6 +81,10 @@ type world struct {
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
+	// Each change needs the locks of the registry. See lock_other.go.
+	if runtime.GOOS == "windows" {
+		t.Skip("multibird has no locks on Windows yet")
+	}
 	paths := platform.NewPaths(t.TempDir())
 	w := &world{
 		t: t, paths: paths,

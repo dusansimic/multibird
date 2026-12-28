@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,9 @@ func TestHostnameFor(t *testing.T) {
 
 // All processes of one lab share the places for hosts.
 func TestSlots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the lab needs a Unix system")
+	}
 	open := func() *Lab {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "go.mod"), nil, 0o600); err != nil {

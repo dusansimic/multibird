@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/dusansimic/multibird/internal/lifecycle"
+	"github.com/dusansimic/multibird/internal/platform"
 )
 
 // testApp is a command line of a normal user. It records what sudo gets.
@@ -25,6 +27,14 @@ func testApp(t *testing.T) (a *app, stderr *bytes.Buffer, sudo *[][]string) {
 		return nil
 	}
 	return a, stderr, sudo
+}
+
+// needsPlatform skips a test on a system where no command can run yet.
+func needsPlatform(t *testing.T, a *app) {
+	t.Helper()
+	if _, err := platform.New(platform.NewPaths(a.root)); errors.Is(err, platform.ErrNotSupported) {
+		t.Skipf("multibird on %s: %v", runtime.GOOS, err)
+	}
 }
 
 func TestRootCommandsRunThroughSudo(t *testing.T) {
