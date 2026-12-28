@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -110,9 +111,36 @@ func TestUpKeepsTheSetupKeyPrivate(t *testing.T) {
 	}
 }
 
+// syncBuffer is a buffer that the timer of Up and the test can both use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	// delay makes a write slow.
+	delay time.Duration
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	time.Sleep(b.delay)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 func TestUpShowsTheOutputOfASlowCommand(t *testing.T) {
 	cli, _ := fakeNetbird(t, `echo "Use this URL to log in"; sleep 3`)
-	var out bytes.Buffer
+	var out syncBuffer
 	if err := cli.Up(t.Context(), UpOptions{Output: &out}); err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +153,21 @@ func TestUpShowsTheOutputOfASlowCommand(t *testing.T) {
 	if err := cli.Up(t.Context(), UpOptions{Output: &out}); err != nil {
 		t.Fatal(err)
 	}
-	if out.Len() != 0 {
+	if out.String() != "" {
 		t.Errorf("output of a fast command = %q, want none", out.String())
+	}
+}
+
+// The command ends while the delayed output is still on its way. The caller can
+// use the output after Up, so Up must wait for it.
+func TestUpEndsItsOutputBeforeItReturns(t *testing.T) {
+	cli, _ := fakeNetbird(t, `echo "Use this URL to log in"; sleep 2.5`)
+	out := syncBuffer{delay: 1500 * time.Millisecond}
+	if err := cli.Up(t.Context(), UpOptions{Output: &out}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Use this URL") {
+		t.Errorf("output at the return of Up = %q, want the URL", out.String())
 	}
 }
 

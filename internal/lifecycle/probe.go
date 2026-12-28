@@ -47,7 +47,8 @@ type probed struct {
 // The lock is free while the daemon connects. After success, the caller has it.
 func (m *Manager) probe(ctx context.Context, l *lock, p registry.Profile, login Login, choice selection) (res probed, err error) {
 	unit := platform.Unit{Profile: p.Name, Probe: true}
-	if err := l.acquire(ctx); err != nil {
+	// Nothing of a removed profile must come back.
+	if _, _, err := m.relock(ctx, l, p); err != nil {
 		return res, err
 	}
 	// The daemon must not copy the identity of an old NetBird installation.
@@ -121,8 +122,11 @@ func (m *Manager) unlockedReading(ctx context.Context, l *lock, p registry.Profi
 	if err != nil {
 		return r, err
 	}
-	_, _, err = m.relock(ctx, l, p)
-	return r, err
+	if _, _, err = m.relock(ctx, l, p); err != nil {
+		return r, err
+	}
+	// "down" stops the probe too. Nothing must start after it.
+	return r, m.stillRuns(ctx, unit)
 }
 
 // connect runs "netbird up". It returns the file of the setup key that it used,

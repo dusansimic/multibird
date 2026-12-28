@@ -25,6 +25,8 @@ import (
 type netlinkHostNet struct {
 	// resolvConfs are in order of priority. Only the first that exists counts.
 	resolvConfs []string
+	// ruleList is netlink.RuleList. A test gives its own.
+	ruleList func(family int) ([]netlink.Rule, error)
 }
 
 // dumpAttempts limits the retries of a netlink dump that changes while the
@@ -47,7 +49,7 @@ func (h *netlinkHostNet) Claims(ctx context.Context, exclude []string) ([]collis
 	var routeClaims []collision.Claim
 	// One dump for each family: FAMILY_ALL also gives multicast and MPLS routes.
 	for _, family := range families {
-		rules, err := dump(ctx, func() ([]netlink.Rule, error) { return netlink.RuleList(family) })
+		rules, err := familyDump(ctx, func() ([]netlink.Rule, error) { return h.ruleList(family) })
 		if err != nil {
 			return nil, fmt.Errorf("list routing rules: %w", err)
 		}
@@ -55,7 +57,8 @@ func (h *netlinkHostNet) Claims(ctx context.Context, exclude []string) ([]collis
 		if err != nil {
 			return nil, err
 		}
-		routeClaims = append(routeClaims, t.routeClaims(routes, laterTables(rules))...)
+		later, unreached := laterTables(rules, routes)
+		routeClaims = append(routeClaims, t.routeClaims(routes, later, unreached)...)
 	}
 	servers, err := h.dnsServers()
 	if err != nil {
@@ -72,7 +75,7 @@ var families = []int{netlink.FAMILY_V4, netlink.FAMILY_V6}
 // listRoutes returns the routes of one family in one table, or in all tables
 // for RT_TABLE_UNSPEC.
 func listRoutes(ctx context.Context, family, table int) ([]netlink.Route, error) {
-	routes, err := dump(ctx, func() ([]netlink.Route, error) {
+	routes, err := familyDump(ctx, func() ([]netlink.Route, error) {
 		// Without the table filter, the list has only the main table.
 		return netlink.RouteListFiltered(family, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
 	})
@@ -127,6 +130,17 @@ func nextHops(r netlink.Route) []nextHop {
 		hops = append(hops, nextHop{link: h.LinkIndex, gw: h.Gw, via: h.Via})
 	}
 	return hops
+}
+
+// familyDump is dump for a list of one address family. A kernel without the
+// family, for example IPv6 with ipv6.disable=1, has nothing of it: it answers
+// EAFNOSUPPORT, for example for the routing rules.
+func familyDump[T any](ctx context.Context, list func() ([]T, error)) ([]T, error) {
+	out, err := dump(ctx, list)
+	if errors.Is(err, unix.EAFNOSUPPORT) {
+		return nil, nil
+	}
+	return out, err
 }
 
 // dump runs a netlink dump again if its result can be incomplete.
@@ -255,9 +269,9 @@ type nextHop struct {
 }
 
 // routeClaims returns the destination of each route and the gateway of each
-// default route, from all tables except local. later has the tables that the
-// kernel reads after the main table.
-func (t interfaceTable) routeClaims(routes []netlink.Route, later map[int]bool) []collision.Claim {
+// default route, from all tables except local. later and unreached are the
+// results of laterTables.
+func (t interfaceTable) routeClaims(routes []netlink.Route, later, unreached map[int]bool) []collision.Claim {
 	var claims []collision.Claim
 	for _, r := range routes {
 		if r.Table == unix.RT_TABLE_LOCAL {
@@ -300,7 +314,7 @@ func (t interfaceTable) routeClaims(routes []netlink.Route, later map[int]bool) 
 			if !collision.Ignored(dst) {
 				claims = append(claims, collision.Claim{
 					Prefix: dst, Kind: collision.KindRoute, Interface: t.name(hops[0].link), Label: label,
-					AfterMain: later[r.Table],
+					AfterMain: later[r.Table], Unreached: unreached[r.Table],
 				})
 			}
 			continue

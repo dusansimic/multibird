@@ -10,6 +10,30 @@ func behind(p string) Claim {
 	return Claim{Prefix: pfx(p), Kind: KindRoute, Interface: "wt0", Label: "route in table 7120", AfterMain: true}
 }
 
+// The kernel never reads an unreached table: its route does not take traffic of
+// the profile, and it is no path to an address.
+func TestUnreachedRoute(t *testing.T) {
+	unreached := func(p string) Claim {
+		c := route(p)
+		c.Unreached = true
+		return c
+	}
+	runCases(t, []checkCase{
+		{
+			name:      "a smaller network is only hidden",
+			candidate: claims(routed("10.0.0.0/8")),
+			host:      claims(unreached("10.1.0.0/16")),
+			want:      []string{"WARN route-contains-subnet 10.0.0.0/8 10.1.0.0/16"},
+		},
+		{
+			name:      "it does not protect the DNS server",
+			candidate: claims(routed("203.0.113.0/24")),
+			host:      claims(dnsServer("203.0.113.53/32"), unreached("203.0.113.53/32")),
+			want:      []string{"BLOCK route-contains-endpoint 203.0.113.0/24 203.0.113.53/32"},
+		},
+	})
+}
+
 // A route of a profile is in the main table. It takes the traffic of each
 // smaller network in a table that the host reads later.
 func TestRuleRouteShadows(t *testing.T) {

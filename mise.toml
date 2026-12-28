@@ -17,8 +17,10 @@ description = "Build the multibird binary into bin/ (set VERSION to stamp a rele
 run = "go build -trimpath -ldflags \"-X main.version={{ env.VERSION | default(value='') }}\" -o bin/ ./cmd/multibird"
 
 [tasks.test]
-description = "Run the unit tests"
-run = "go test ./..."
+description = "Run the unit tests (on Linux with a C compiler, also the race detector)"
+# The race detector needs cgo. Without a C compiler, Go turns cgo off.
+run = 'go test $([ "$(uname)" = Linux ] && [ "$(go env CGO_ENABLED)" = 1 ] && echo -race) ./...'
+run_windows = "go test ./..."
 
 [tasks.lint]
 description = "Lint the Go code and the workflows"

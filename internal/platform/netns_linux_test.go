@@ -223,6 +223,12 @@ func testHostNet(t *testing.T) {
 	n.rule(netlink.FAMILY_V4, 90, 204, func(r *netlink.Rule) { r.Src = dst("192.168.2.0/24") })
 	n.route(netlink.Route{LinkIndex: wt0.Attrs().Index, Table: 52, Dst: dst("10.52.0.0/16")})
 	n.route(netlink.Route{LinkIndex: l1, Table: 204, Dst: dst("10.54.0.0/16")})
+	// A table behind the main table, which has a default route: the kernel
+	// never reads it.
+	for family, prefix := range map[int]string{netlink.FAMILY_V4: "10.55.0.0/16", netlink.FAMILY_V6: "fd00:55::/64"} {
+		n.rule(family, 40000, 205, func(*netlink.Rule) {})
+		n.route(netlink.Route{LinkIndex: l1, Table: 205, Dst: dst(prefix)})
+	}
 
 	root := t.TempDir()
 	paths := NewPaths(root)
@@ -258,6 +264,8 @@ func testHostNet(t *testing.T) {
 		"route fd00:7120::/64 wt0 route in table 7120 after-main",
 		"route 10.52.0.0/16 wt0 route in table 52 after-main",
 		"route 10.54.0.0/16 lan1 route in table 204",
+		"route 10.55.0.0/16 lan1 route in table 205 unreached",
+		"route fd00:55::/64 lan1 route in table 205 unreached",
 		"route 10.30.0.0/16 lan0 route in table 100000",
 		"route 10.40.0.0/16 lan0 route",
 		"route 10.73.0.0/16 lan0 route",
@@ -342,6 +350,9 @@ func claimText(c collision.Claim) string {
 	s := fmt.Sprintf("%s %s %s %s", c.Kind, c.Prefix, c.Interface, c.Label)
 	if c.AfterMain {
 		s += " after-main"
+	}
+	if c.Unreached {
+		s += " unreached"
 	}
 	return s
 }

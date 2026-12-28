@@ -202,14 +202,16 @@ func (m *Manager) liveClaims(ctx context.Context, l *lock, p registry.Profile) (
 	if _, _, err := m.relock(ctx, l, p); err != nil {
 		return nil, err
 	}
+	// A stopped unit has no routes, and its snapshot must not lose any.
+	if err := m.stillRuns(ctx, unit); err != nil {
+		return nil, err
+	}
 	claims, err := m.claims(ctx, p.Name, r)
 	if err != nil {
 		return nil, err
 	}
-	hidden, err := m.hiddenRoutes(ctx, p, claims)
-	if err != nil {
+	if claims, err = m.withHidden(ctx, p, r, claims); err != nil {
 		return nil, err
 	}
-	claims = append(claims, hidden...)
 	return claims, m.Store.SaveSnapshot(registry.NewNetworks(p.Name, claims))
 }

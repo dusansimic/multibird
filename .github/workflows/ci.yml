@@ -55,6 +55,10 @@ jobs:
         env:
           # A skipped namespace test must not pass without notice.
           MULTIBIRD_REQUIRE_NETNS: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # On Linux, the tests must run with the race detector, which needs
+          # cgo. Without this, a missing C compiler turns it off without notice.
+          # An empty value is the default of Go.
+          CGO_ENABLED: ${{ runner.os == 'Linux' && '1' || '' }}
 
   cross:
     runs-on: ubuntu-latest

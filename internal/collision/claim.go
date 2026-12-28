@@ -56,6 +56,10 @@ type Claim struct {
 	// the main table. A route in the main table wins against it, also if it is
 	// less specific.
 	AfterMain bool `json:"afterMain,omitempty"`
+	// Unreached is true for a route in a table that the host never reads: the
+	// main table takes each packet before it. So it gives no path to an
+	// address.
+	Unreached bool `json:"unreached,omitempty"`
 }
 
 // DefaultRouteBits is the longest prefix that counts as a default route. A
@@ -150,6 +154,7 @@ func compareClaims(a, b Claim) int {
 		cmp.Compare(a.Interface, b.Interface),
 		cmp.Compare(a.Label, b.Label),
 		compareBools(a.AfterMain, b.AfterMain),
+		compareBools(a.Unreached, b.Unreached),
 	)
 }
 

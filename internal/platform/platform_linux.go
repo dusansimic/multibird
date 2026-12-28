@@ -9,6 +9,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/vishvananda/netlink"
 )
 
 // New returns the parts for Linux with systemd.
@@ -16,9 +18,12 @@ func New(paths Paths) (*Platform, error) {
 	return &Platform{
 		Paths:   paths,
 		Service: systemd{paths: paths},
-		HostNet: &netlinkHostNet{resolvConfs: []string{paths.ResolvedConf(), paths.ResolvConf()}},
-		DNS:     resolved{cgroup: paths.ResolvedCgroup(), resolvConf: paths.ResolvConf(), nsswitch: paths.NSSwitch()},
-		System:  linuxSystem{paths: paths},
+		HostNet: &netlinkHostNet{
+			resolvConfs: []string{paths.ResolvedConf(), paths.ResolvConf()},
+			ruleList:    netlink.RuleList,
+		},
+		DNS:    resolved{cgroup: paths.ResolvedCgroup(), resolvConf: paths.ResolvConf(), nsswitch: paths.NSSwitch()},
+		System: linuxSystem{paths: paths},
 	}, nil
 }
 

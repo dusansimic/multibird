@@ -73,6 +73,30 @@ func TestDumpStopsWithTheContext(t *testing.T) {
 	}
 }
 
+// A kernel with ipv6.disable=1 has no IPv6 rules and says so with an error.
+func TestClaimsWithoutIPv6(t *testing.T) {
+	var asked []int
+	h := &netlinkHostNet{ruleList: func(family int) ([]netlink.Rule, error) {
+		asked = append(asked, family)
+		if family == netlink.FAMILY_V6 {
+			return nil, unix.EAFNOSUPPORT
+		}
+		return nil, nil
+	}}
+	if _, err := h.Claims(t.Context(), nil); err != nil {
+		t.Errorf("Claims() = %v", err)
+	}
+	if !slices.Equal(asked, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}) {
+		t.Errorf("families = %v", asked)
+	}
+
+	// Any other error stays one: an incomplete list can hide a collision.
+	h.ruleList = func(int) ([]netlink.Rule, error) { return nil, unix.EPERM }
+	if _, err := h.Claims(t.Context(), nil); !errors.Is(err, unix.EPERM) {
+		t.Errorf("Claims() = %v, want EPERM", err)
+	}
+}
+
 func TestDNSServers(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) string {

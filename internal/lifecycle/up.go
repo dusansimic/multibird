@@ -59,7 +59,7 @@ func (m *Manager) Up(ctx context.Context, name string, o UpOptions) (UpResult, e
 	}
 	// A failure here does not stop the profile.
 	if err == nil && o.Enable {
-		err = m.Enable(ctx, name)
+		err = m.enableRunning(ctx, name)
 	}
 	return res, err
 }
@@ -103,6 +103,12 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 		}
 		if state, err = m.Service.State(ctx, unit); err != nil {
 			return res, errors.Join(statusErr, err)
+		}
+		// A gate that does not permit a restart writes a rejection, and a crash
+		// leaves a failed unit. Without them, another command or the user
+		// stopped the unit, and it stays stopped.
+		if _, rejected := m.Store.Rejection(name); state.Active == platform.StateInactive && errors.Is(rejected, fs.ErrNotExist) {
+			return res, fmt.Errorf("profile %s was stopped while multibird up worked on it: it stays stopped", name)
 		}
 		// A unit that the gate did not permit to restart gets a new start.
 		if running(state) {
@@ -155,7 +161,7 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 		return res, err
 	}
 	// The lock was free during the login.
-	reg, p, err := m.profile(name)
+	reg, p, err := m.relock(ctx, l, p)
 	if err != nil {
 		return res, err
 	}
@@ -238,18 +244,17 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 		return res, err
 	}
 	// NetBird can install more than its list shows.
-	hidden, err := m.hiddenRoutes(ctx, p, live)
-	if err != nil {
+	if live, err = m.withHidden(ctx, p, r, live); err != nil {
 		return res, err
 	}
-	live = append(live, hidden...)
 
 	// The networks can differ from the dry run, and another profile can have
 	// started in the meantime.
-	if err := l.acquire(ctx); err != nil {
+	if reg, p, err = m.relock(ctx, l, p); err != nil {
 		return res, err
 	}
-	if reg, p, err = m.profile(name); err != nil {
+	// "down" can have stopped the unit.
+	if err := m.stillRuns(ctx, unit); err != nil {
 		return res, err
 	}
 	if others, err = m.otherClaims(reg, name); err != nil {
@@ -274,7 +279,7 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 	networks := registry.NewNetworks(name, live)
 	claim := networks
 	claim.Strict = o.Strict
-	return res, errors.Join(m.Store.SaveClaim(claim), m.Store.SaveSnapshot(networks))
+	return res, errors.Join(m.saveClaim(ctx, claim), m.Store.SaveSnapshot(networks))
 }
 
 // reselect changes the routes of a profile that runs. A route that the profile
@@ -291,6 +296,9 @@ func (m *Manager) reselect(ctx context.Context, l *lock, p registry.Profile, o U
 			return r, err
 		}
 		if reg, p, err = m.relock(ctx, l, p); err != nil {
+			return r, err
+		}
+		if err = m.stillRuns(ctx, unit); err != nil {
 			return r, err
 		}
 		others, err = m.otherClaims(reg, p.Name)
@@ -372,11 +380,9 @@ func (m *Manager) reselect(ctx context.Context, l *lock, p registry.Profile, o U
 	if err != nil {
 		return err
 	}
-	hidden, err := m.hiddenRoutes(ctx, p, claims)
-	if err != nil {
+	if claims, err = m.withHidden(ctx, p, r, claims); err != nil {
 		return err
 	}
-	claims = append(claims, hidden...)
 	if err := m.forgetRoutes(p.Name, slices.Concat(choice.skip, choice.use)); err != nil {
 		return err
 	}
@@ -386,7 +392,28 @@ func (m *Manager) reselect(ctx context.Context, l *lock, p registry.Profile, o U
 	// A claim that is missing or damaged does not say more than this call.
 	old, _ := m.Store.Claim(p.Name)
 	claim.Strict = o.Strict || old.Strict
-	return errors.Join(m.Store.SaveClaim(claim), m.Store.SaveSnapshot(networks))
+	return errors.Join(m.saveClaim(ctx, claim), m.Store.SaveSnapshot(networks))
+}
+
+// errUnitStopped means that a unit stopped while a command worked on it.
+var errUnitStopped = errors.New("its unit does not run any more")
+
+// saveClaim writes the claim of a unit that must run. A unit can stop by itself
+// at any time, and its release takes no lock. So the state is read after the
+// write: the claim of a unit that does not run is removed here, and a later
+// stop removes it itself.
+func (m *Manager) saveClaim(ctx context.Context, claim registry.Networks) error {
+	if err := m.Store.SaveClaim(claim); err != nil {
+		return err
+	}
+	state, err := m.Service.State(ctx, platform.Unit{Profile: claim.Profile})
+	if err != nil || running(state) {
+		return err
+	}
+	return errors.Join(
+		fmt.Errorf("profile %s: %w: see journalctl -u 'multibird@%s'", claim.Profile, errUnitStopped, claim.Profile),
+		m.Store.RemoveClaim(claim.Profile),
+	)
 }
 
 // interfaceIsFree fails if the interface of a stopped profile exists. It can

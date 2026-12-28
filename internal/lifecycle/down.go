@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/dusansimic/multibird/internal/platform"
 )
@@ -99,6 +100,24 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 // Disable stops the start of a profile at boot.
 func (m *Manager) Disable(ctx context.Context, name string) error {
 	return m.setBoot(ctx, name, false)
+}
+
+// enableRunning is Enable after a start. It does not enable a profile that
+// "down --disable" stopped in the meantime.
+func (m *Manager) enableRunning(ctx context.Context, name string) error {
+	l := &lock{m: m}
+	if err := l.acquire(ctx); err != nil {
+		return err
+	}
+	defer l.release()
+
+	if _, _, err := m.profile(name); err != nil {
+		return err
+	}
+	if err := m.stillRuns(ctx, platform.Unit{Profile: name}); err != nil {
+		return fmt.Errorf("%w: it does not start at boot", err)
+	}
+	return m.setUnit(ctx, name, true)
 }
 
 func (m *Manager) setBoot(ctx context.Context, name string, enabled bool) error {

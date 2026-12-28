@@ -228,10 +228,10 @@ func decide(c, h Claim, strict, shielded bool) (Severity, Rule) {
 // shielded reports whether the host keeps its own path to h when the routed
 // network c is installed: a subnet or route of the host that is more specific
 // than c contains h, so the kernel does not use c for it. A route in a later
-// table does not do this.
+// table or in a table that the kernel never reads does not do this.
 func shielded(c, h Claim, hosts []Claim) bool {
 	return slices.ContainsFunc(hosts, func(s Claim) bool {
-		return !s.Stopped && !s.AfterMain && (s.Kind == KindInterface || s.Kind == KindRoute) &&
+		return !s.Stopped && !s.AfterMain && !s.Unreached && (s.Kind == KindInterface || s.Kind == KindRoute) &&
 			s.Prefix.Bits() > c.Prefix.Bits() && contains(s.Prefix, h.Prefix)
 	})
 }

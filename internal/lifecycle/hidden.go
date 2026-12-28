@@ -102,9 +102,38 @@ func unlisted(p registry.Profile, claims []collision.Claim, routes []netip.Prefi
 	return out
 }
 
-// hiddenRoutes returns the networks that NetBird installed on the interface of a
-// profile that just started or runs, and that claims does not have.
-func (m *Manager) hiddenRoutes(ctx context.Context, p registry.Profile, claims []collision.Claim) ([]collision.Claim, error) {
+// withHidden adds to claims the networks that NetBird installed on the
+// interface of a profile that just started or runs, and that claims does not
+// have. r is the reading that gave claims.
+func (m *Manager) withHidden(ctx context.Context, p registry.Profile, r reading, claims []collision.Claim) ([]collision.Claim, error) {
+	routes, err := m.installedRoutes(ctx, p, claims)
+	if err != nil {
+		return nil, err
+	}
+	hidden := unlisted(p, claims, routes)
+	if len(hidden) > 0 {
+		// The list can be older than the routes: a domain can get its address
+		// at any time. So read it again.
+		if r.networks, err = listNetworks(ctx, m.Daemon(p.Name)); err != nil {
+			return nil, err
+		}
+		// The warnings are those of the first reading.
+		fresh, _, err := netbird.Claims(ctx, p.Name, r.status, r.networks, m.Resolve)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range fresh {
+			if !slices.Contains(claims, c) {
+				claims = append(claims, c)
+			}
+		}
+		hidden = unlisted(p, claims, routes)
+	}
+	return append(claims, hidden...), nil
+}
+
+// installedRoutes returns the routes on the interface of a profile.
+func (m *Manager) installedRoutes(ctx context.Context, p registry.Profile, claims []collision.Claim) ([]netip.Prefix, error) {
 	// NetBird adds its routes a moment after the address, so wait a short time
 	// until the listed ones are there. One without a connected peer never is.
 	deadline := 4 * m.Timing.Stable / m.Timing.Poll
@@ -117,7 +146,7 @@ func (m *Manager) hiddenRoutes(ctx context.Context, p registry.Profile, claims [
 			return c.Kind == collision.KindRouted && !collision.Ignored(c.Prefix) && !slices.Contains(routes, c.Prefix)
 		})
 		if !missing || i >= int(deadline) {
-			return unlisted(p, claims, routes), nil
+			return routes, nil
 		}
 		if err := sleep(ctx, m.Timing.Poll); err != nil {
 			return nil, err

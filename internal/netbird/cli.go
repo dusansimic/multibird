@@ -185,9 +185,11 @@ func (c CLI) Up(ctx context.Context, o UpOptions) error {
 	out := &delayedWriter{target: o.Output, secret: secret}
 	cmd.Stdout, cmd.Stderr = out, out
 	timer := time.AfterFunc(outputDelay, out.flush)
-	defer timer.Stop()
-
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	// Stop does not wait for a flush that runs, so end the output too.
+	timer.Stop()
+	out.stop()
+	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("netbird up: %w", context.Cause(ctx))
 		}
@@ -254,6 +256,14 @@ func (w *delayedWriter) flush() {
 		w.buf.Reset()
 		w.flushed = true
 	}
+}
+
+// stop ends the output. It waits for a flush that runs, and after it nothing
+// writes to the target.
+func (w *delayedWriter) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.target = nil
 }
 
 // pending returns the output that the user did not see, for an error message.

@@ -14,7 +14,6 @@ import (
 
 	"github.com/dusansimic/multibird/internal/collision"
 	"github.com/dusansimic/multibird/internal/netbird"
-	"github.com/dusansimic/multibird/internal/platform"
 	"github.com/dusansimic/multibird/internal/registry"
 	"github.com/dusansimic/multibird/internal/text"
 )
@@ -766,22 +765,15 @@ func (g *Guard) save(ctx context.Context, v *view, n registry.Networks) error {
 		return nil
 	}
 	n.Time = g.clock.Now().UTC()
-	if err := g.m.Store.SaveClaim(n); err != nil {
-		return err
-	}
 	if networks {
 		snapshot := registry.NewNetworks(v.p.Name, n.Claims)
 		if err := g.m.Store.SaveSnapshot(snapshot); err != nil {
 			return err
 		}
 	}
-	// A unit can stop by itself at any time, and its release takes no lock.
-	state, err := g.m.Service.State(ctx, platform.Unit{Profile: v.p.Name})
-	if err != nil {
+	// For the guard, a unit that stopped is not a problem.
+	if err := g.m.saveClaim(ctx, n); !errors.Is(err, errUnitStopped) {
 		return err
-	}
-	if !running(state) {
-		return g.m.Store.RemoveClaim(v.p.Name)
 	}
 	return nil
 }
