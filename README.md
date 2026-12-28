@@ -124,3 +124,7 @@ mise run lab:down
 The end-to-end tests need rootless Podman and the kernel modules `wireguard`, `tun` and `dummy`. They do not change the network of your computer.
 
 multibird is an independent project. It is not made or approved by NetBird.
+
+## License
+
+[BSD 2-Clause](LICENSE)
