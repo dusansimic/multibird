@@ -27,6 +27,13 @@ const (
 	RuleRouteEquals Rule = "route-equals-subnet"
 	// RuleRouteInside is a routed network inside a host subnet.
 	RuleRouteInside Rule = "route-inside-subnet"
+	// RuleRouteShadows is a routed network with a smaller network in it that
+	// the host has in a table after the main table: the routed network takes
+	// its traffic.
+	RuleRouteShadows Rule = "route-takes-later-table"
+	// RuleServerRouted is a management, signal or relay address of the profile
+	// in a routed network of another profile that runs.
+	RuleServerRouted Rule = "server-in-route"
 	// RuleRouteEndpoint is a routed network with the default gateway, a DNS
 	// server or a management, signal or relay address in it. It does not apply
 	// if the host reaches the address through a more specific subnet.
@@ -45,8 +52,8 @@ const (
 
 // ruleOrder gives the first matching rule if more rules apply.
 var ruleOrder = []Rule{
-	RuleOverlay, RuleRouteEquals, RuleRouteInside, RuleRouteEndpoint, RuleRouteContains,
-	RuleStopped, RuleDomain, RuleExitNode, RuleDNSAll,
+	RuleOverlay, RuleRouteEquals, RuleRouteInside, RuleRouteShadows, RuleServerRouted,
+	RuleRouteEndpoint, RuleRouteContains, RuleStopped, RuleDomain, RuleExitNode, RuleDNSAll,
 }
 
 // Finding is one result of Check.
@@ -134,6 +141,7 @@ func Check(candidate, host []Claim, opts Options) []Finding {
 		}
 		findings = append(findings, compare(c, hosts, opts)...)
 	}
+	findings = append(findings, compareServers(hosts, own, opts)...)
 	findings = append(findings, compareDNS(candidates, hosts)...)
 
 	slices.SortFunc(findings, compareFindings)
@@ -202,6 +210,8 @@ func decide(c, h Claim, strict, shielded bool) (Severity, Rule) {
 		return Block, RuleOverlay
 	case c.Kind == KindDomain || h.Kind == KindDomain:
 		return Warn, RuleDomain
+	case h.AfterMain && h.Prefix.Bits() > c.Prefix.Bits() && !shielded:
+		return Block, RuleRouteShadows
 	case h.Kind.isPoint() && !shielded:
 		return Block, RuleRouteEndpoint
 	case h.Prefix == c.Prefix:
@@ -215,14 +225,47 @@ func decide(c, h Claim, strict, shielded bool) (Severity, Rule) {
 	}
 }
 
-// shielded reports whether the host keeps its own path to the point h when the
-// routed network c is installed: a subnet or route of the host that is more
-// specific than c contains the point, so the kernel does not use c for it.
+// shielded reports whether the host keeps its own path to h when the routed
+// network c is installed: a subnet or route of the host that is more specific
+// than c contains h, so the kernel does not use c for it. A route in a later
+// table does not do this.
 func shielded(c, h Claim, hosts []Claim) bool {
-	return h.Kind.isPoint() && slices.ContainsFunc(hosts, func(s Claim) bool {
-		return !s.Stopped && (s.Kind == KindInterface || s.Kind == KindRoute) &&
+	return slices.ContainsFunc(hosts, func(s Claim) bool {
+		return !s.Stopped && !s.AfterMain && (s.Kind == KindInterface || s.Kind == KindRoute) &&
 			s.Prefix.Bits() > c.Prefix.Bits() && contains(s.Prefix, h.Prefix)
 	})
+}
+
+// compareServers checks the servers of the checked profile against the routed
+// networks of the other profiles that run: such a route takes the traffic to
+// the server into another network.
+func compareServers(hosts []Claim, own map[string]bool, opts Options) []Finding {
+	var findings []Finding
+	seen := map[netip.Prefix]bool{}
+	for _, server := range hosts {
+		if server.Kind != KindTransport || !own[server.Profile] || seen[server.Prefix] {
+			continue
+		}
+		seen[server.Prefix] = true
+		groups := map[groupKey][]match{}
+		for _, r := range hosts {
+			routed := r.Kind == KindRouted || r.Kind == KindDomain
+			if !routed || r.Stopped || r.Profile == "" || own[r.Profile] ||
+				!contains(r.Prefix, server.Prefix) || shielded(r, server, hosts) {
+				continue
+			}
+			m := match{severity: Block, rule: RuleServerRouted, host: r}
+			if r.Kind == KindDomain {
+				m.severity, m.rule = Warn, RuleDomain
+			}
+			key := groupKey{prefix: r.Prefix}
+			groups[key] = append(groups[key], m)
+		}
+		for _, key := range slices.SortedFunc(maps.Keys(groups), compareKeys) {
+			findings = append(findings, merge(server, groups[key], opts.AllowOverlaps))
+		}
+	}
+	return findings
 }
 
 // foldPoints moves a gateway, DNS or transport address into the group of the

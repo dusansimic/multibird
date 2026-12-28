@@ -52,6 +52,10 @@ type Claim struct {
 	// Label describes the claim for the user, for example "local LAN" or
 	// "management server".
 	Label string `json:"label,omitempty"`
+	// AfterMain is true for a route in a table that the host reads only after
+	// the main table. A route in the main table wins against it, also if it is
+	// less specific.
+	AfterMain bool `json:"afterMain,omitempty"`
 }
 
 // DefaultRouteBits is the longest prefix that counts as a default route. A
@@ -145,6 +149,7 @@ func compareClaims(a, b Claim) int {
 		cmp.Compare(a.Name, b.Name),
 		cmp.Compare(a.Interface, b.Interface),
 		cmp.Compare(a.Label, b.Label),
+		compareBools(a.AfterMain, b.AfterMain),
 	)
 }
 

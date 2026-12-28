@@ -168,7 +168,7 @@ func TestProblems(t *testing.T) {
 			write(t, filepath.Join(d.Paths.ProfileDir("b"), "default.json"), `{"PrivateKey": "key-a"}`)
 		}, "profiles", Fail, "same key"},
 		{"state of a removed profile", func(t *testing.T, _ *computer, d *Doctor) {
-			write(t, filepath.Join(d.Paths.ProfileDir("gone"), "default.json"), `{}`)
+			write(t, filepath.Join(d.Paths.ProfileDir("gone"), "default.json"), `{"PrivateKey": "key-gone"}`)
 		}, "profiles", Warn, "removed profile gone"},
 		{"unit of an unknown profile", func(_ *testing.T, c *computer, _ *Doctor) {
 			c.instances = []string{"a", "gone"}

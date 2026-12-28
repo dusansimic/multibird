@@ -58,6 +58,12 @@ func (p Paths) ProfileDir(profile string) string {
 	return filepath.Join(p.ProfilesDir(), profile)
 }
 
+// Config is the NetBird profile in the state directory of a profile. It is the
+// profile "default" of its daemon.
+func (p Paths) Config(profile string) string {
+	return filepath.Join(p.ProfileDir(profile), "default.json")
+}
+
 // LoggedIn exists if the profile has an identity that a server knows.
 func (p Paths) LoggedIn(profile string) string {
 	return filepath.Join(p.ProfileDir(profile), "multibird-logged-in")
@@ -120,6 +126,12 @@ func (p Paths) ClaimsDir() string { return p.join("run/multibird/claims") }
 // Claim is the networks of a profile that starts or runs.
 func (p Paths) Claim(profile string) string {
 	return filepath.Join(p.ClaimsDir(), profile+".json")
+}
+
+// Unclean marks a profile whose unit did not stop cleanly, so that its daemon
+// can have left something on the host.
+func (p Paths) Unclean(profile string) string {
+	return filepath.Join(p.join("run/multibird/unclean.d"), profile)
 }
 
 // Rejection is the reason why the start gate did not permit the last start of

@@ -16,6 +16,7 @@ import (
 	"github.com/dusansimic/multibird/internal/netbird"
 	"github.com/dusansimic/multibird/internal/platform"
 	"github.com/dusansimic/multibird/internal/registry"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // The guard repeats the check of "up" while the profiles run, because a server
@@ -313,6 +314,22 @@ func (g *Guard) readDaemon(ctx context.Context, v *view) error {
 	if len(networks) == 0 && !connected {
 		return errors.New("no network map yet")
 	}
+	routes, err := g.m.HostNet.Routes(ctx, v.p.Interface())
+	if err != nil {
+		return fmt.Errorf("read the routes of %s: %w", v.p.Interface(), err)
+	}
+	mustReadAgain, err := incomplete(v, networks, routes)
+	if err != nil {
+		return err
+	}
+	if mustReadAgain {
+		if networks, err = listNetworks(ctx, d); err != nil {
+			return err
+		}
+	}
+	// The overlay and each listed network, also one that is not used: together
+	// they explain the routes on the interface.
+	known := overlays(v.claim.Claims)
 
 	used, held := map[string][]collision.Claim{}, map[string][]collision.Claim{}
 	for _, n := range networks {
@@ -324,6 +341,7 @@ func (g *Guard) readDaemon(ctx context.Context, v *view) error {
 		if err != nil {
 			return err
 		}
+		known = append(known, claims...)
 		_, routed := byRoute(claims)
 		for id, c := range routed {
 			if n.Selected {
@@ -345,17 +363,54 @@ func (g *Guard) readDaemon(ctx context.Context, v *view) error {
 			delete(g.messages, "resolve "+v.p.Name)
 		}
 		v.base, _ = byRoute(claims)
+		known = append(known, overlays(claims)...)
 		v.complete = true
 	}
+	v.base = append(slices.DeleteFunc(v.base, isUnlisted), unlisted(v.p, known, routes)...)
 	v.live, v.used, v.held = true, used, held
 	return nil
+}
+
+// incomplete reports whether one read of the list can miss a network: the
+// interface has a route that it does not explain, or a removed route had more
+// networks than it shows now.
+func incomplete(v *view, networks []netbird.Network, routes []netip.Prefix) (bool, error) {
+	known := overlays(v.claim.Claims)
+	for _, n := range networks {
+		claims, err := collision.NetworkClaims(v.p.Name, n.ID, n.Range, n.Domains, nil)
+		if len(n.Domains) > 0 {
+			resolved := map[string][]string{}
+			for domain, list := range n.ResolvedIPs {
+				resolved[domain] = list.IPs
+			}
+			claims, err = collision.NetworkClaims(v.p.Name, n.ID, n.Range, n.Domains, resolved)
+		}
+		if err != nil {
+			return false, err
+		}
+		if e := v.memory.Route(n.ID); e != nil && e.Removed && len(e.Networks) > len(claims) {
+			return true, nil
+		}
+		known = append(known, claims...)
+	}
+	return len(unlisted(v.p, known, routes)) > 0, nil
+}
+
+func overlays(claims []collision.Claim) []collision.Claim {
+	return slices.DeleteFunc(slices.Clone(claims), func(c collision.Claim) bool { return c.Kind != collision.KindOverlay })
+}
+
+// isUnlisted reports whether a claim is a network that the list of the daemon
+// does not show. The guard cannot remove it.
+func isUnlisted(c collision.Claim) bool {
+	return c.Kind == collision.KindRouted && c.RouteID == ""
 }
 
 // byRoute splits claims into the routed networks of each route and the rest.
 func byRoute(claims []collision.Claim) (rest []collision.Claim, routes map[string][]collision.Claim) {
 	routes = map[string][]collision.Claim{}
 	for _, c := range claims {
-		if c.Kind == collision.KindRouted {
+		if c.Kind == collision.KindRouted && !isUnlisted(c) {
 			routes[c.RouteID] = append(routes[c.RouteID], c)
 		} else {
 			rest = append(rest, c)
@@ -439,7 +494,7 @@ func (g *Guard) plan(views []*view, host []collision.Claim) plan {
 	accepted := map[string][]collision.Claim{}
 	var used, held []candidate
 	for _, v := range views {
-		accepted[v.p.Name] = slices.Clone(v.base)
+		accepted[v.p.Name] = unaccepted(v.p, v.base)
 		for id, claims := range v.used {
 			used = append(used, candidate{v, id, since(v, claims, now)})
 		}
@@ -501,17 +556,48 @@ func (g *Guard) plan(views []*view, host []collision.Claim) plan {
 	}
 
 	for _, v := range views {
-		p.alerts[v.p.Name] = overlayAlerts(v, views, host)
+		p.alerts[v.p.Name] = append(overlayAlerts(v, views, host), unlistedAlerts(v, host, accepted)...)
 	}
 	return p
 }
 
-// blocking returns the first BLOCK finding of claims of a profile, checked as
-// "up" checks them: with the accepted overlaps of the profile and the --strict
-// of its start.
+// blocking returns the BLOCK findings of claims of a profile, checked as "up"
+// checks them: with the accepted overlaps of the profile and the --strict of its
+// start. A server of the profile in a route of another profile is not among
+// them: the check of that route finds it.
 func blocking(v *view, claims, host, others []collision.Claim) []collision.Finding {
 	report := compareWith(v.p, claims, host, others, collision.Options{Strict: v.claim.Strict})
-	return slices.DeleteFunc(report.Findings, func(f collision.Finding) bool { return f.Severity != collision.Block })
+	return slices.DeleteFunc(report.Findings, func(f collision.Finding) bool {
+		return f.Severity != collision.Block || f.Candidate.Kind == collision.KindTransport
+	})
+}
+
+// unlistedAlerts finds the collisions of the networks that the list of the
+// daemon does not show.
+func unlistedAlerts(v *view, host []collision.Claim, accepted map[string][]collision.Claim) []string {
+	var own []collision.Claim
+	found := false
+	for _, c := range v.base {
+		if isUnlisted(c) || c.Kind == collision.KindTransport {
+			own = append(own, c)
+			found = found || isUnlisted(c)
+		}
+	}
+	if !found {
+		return nil
+	}
+	var others []collision.Claim
+	for _, name := range slices.Sorted(maps.Keys(accepted)) {
+		if name != v.p.Name {
+			others = append(others, accepted[name]...)
+		}
+	}
+	var alerts []string
+	for _, f := range blocking(v, own, host, others) {
+		alerts = append(alerts, fmt.Sprintf("the network %s. NetBird installs it, but does not list it, so multibird cannot skip it: stop the profile with multibird down %s",
+			f.Reason(), v.p.Name))
+	}
+	return alerts
 }
 
 // overlayAlerts finds the collisions of the overlay network of a profile. The
@@ -651,7 +737,7 @@ func (g *Guard) applyProfile(ctx context.Context, v *view, p plan) error {
 		}
 		for _, r := range p.remove[name] {
 			g.m.logf("guard: profile %s: skipped the route %s: %s. The profile stays connected. The guard uses the route again when the collision is gone",
-				name, printable(r.id), r.reason)
+				name, text.Line(r.id), r.reason)
 		}
 	}
 
@@ -662,7 +748,7 @@ func (g *Guard) applyProfile(ctx context.Context, v *view, p plan) error {
 		for _, id := range restore {
 			e := memory.Route(id)
 			e.Removed, e.Restored = false, now
-			g.m.logf("guard: profile %s: uses the route %s again: the collision is gone", name, printable(id))
+			g.m.logf("guard: profile %s: uses the route %s again: the collision is gone", name, text.Line(id))
 		}
 		if err := g.m.Store.SaveGuardMemory(memory); err != nil {
 			return err
@@ -759,14 +845,4 @@ func (m *Manager) forgetRoutes(profile string, ids []string) error {
 		return nil
 	}
 	return m.Store.SaveGuardMemory(memory)
-}
-
-// printable removes control characters: names come from a remote server.
-func printable(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < ' ' || (r >= 0x7f && r < 0xa0) {
-			return '?'
-		}
-		return r
-	}, s)
 }

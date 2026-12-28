@@ -8,6 +8,7 @@ import (
 	"github.com/dusansimic/multibird/internal/netbird"
 	"github.com/dusansimic/multibird/internal/platform"
 	"github.com/dusansimic/multibird/internal/registry"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // The shell calls these functions while the user types. They never use sudo,
@@ -56,7 +57,12 @@ func (a *app) skippableRoutes(_ *cobra.Command, args []string, _ string) ([]stri
 		}
 	}
 	slices.Sort(ids)
-	return slices.Compact(ids), cobra.ShellCompDirectiveNoFileComp
+	return printableOnly(slices.Compact(ids)), cobra.ShellCompDirectiveNoFileComp
+}
+
+// printableOnly drops the IDs that a shell cannot show: they are of a server.
+func printableOnly(ids []string) []string {
+	return slices.DeleteFunc(ids, func(id string) bool { return text.Line(id) != id })
 }
 
 // skippedRoutes completes the routes that a profile does not use. Only its
@@ -72,11 +78,11 @@ func (a *app) skippedRoutes(cmd *cobra.Command, args []string, _ string) ([]stri
 	var ids []string
 	for _, n := range networks {
 		if !n.Selected {
-			ids = append(ids, printable(n.ID))
+			ids = append(ids, n.ID)
 		}
 	}
 	slices.Sort(ids)
-	return ids, cobra.ShellCompDirectiveNoFileComp
+	return printableOnly(ids), cobra.ShellCompDirectiveNoFileComp
 }
 
 // noCompletion stops the shell from offering file names.

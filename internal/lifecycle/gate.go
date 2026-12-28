@@ -9,7 +9,12 @@ import (
 
 	"github.com/dusansimic/multibird/internal/collision"
 	"github.com/dusansimic/multibird/internal/registry"
+	"github.com/dusansimic/multibird/internal/text"
 )
+
+// ErrBusy means that another command did not release the lock in time. The
+// unit must try again: the gate command ends with a failure, not a skip.
+var ErrBusy = errors.New("another multibird command is working")
 
 // Gate decides if the unit of a profile can start, and reserves its networks if
 // it can. It compares the last snapshot with the host and with the claims of the
@@ -52,7 +57,7 @@ func (m *Manager) Gate(ctx context.Context, name string) (err error) {
 	claims := snapshot.Claims
 	for _, r := range m.guardRemoved(name) {
 		claims = slices.DeleteFunc(slices.Clone(claims), func(c collision.Claim) bool { return c.RouteID == r.ID })
-		m.logf("profile %s: the guard still skips the route %s: %s", name, printable(r.ID), r.Reason)
+		m.logf("profile %s: the guard still skips the route %s: %s", name, text.Line(r.ID), r.Reason)
 	}
 	// Only profiles that start or run can stop this start.
 	var others []collision.Claim
@@ -67,14 +72,18 @@ func (m *Manager) Gate(ctx context.Context, name string) (err error) {
 		if err != nil {
 			return err
 		}
-		others = append(others, claim.Claims...)
+		o, err := reg.Get(other)
+		if err != nil {
+			return err
+		}
+		others = append(others, unaccepted(o, claim.Claims)...)
 	}
 	report, err := m.compare(ctx, p, claims, others, collision.Options{})
 	if err != nil {
 		return err
 	}
 	if blocked(report) {
-		return fmt.Errorf("%w\n%s", ErrCollision, text(report))
+		return fmt.Errorf("%w\n%s", ErrCollision, reportText(report))
 	}
 	if err := m.Store.SaveClaim(registry.NewNetworks(name, claims)); err != nil {
 		return err
@@ -89,16 +98,27 @@ func (m *Manager) gateLock(ctx context.Context, l *lock, name string) error {
 	defer cancel()
 	err := l.acquire(limited)
 	if err != nil && ctx.Err() == nil && limited.Err() != nil {
-		return fmt.Errorf("another multibird command did not release the lock in %s: start the profile with multibird up %s", m.Timing.GateLockTimeout, name)
+		return fmt.Errorf("%w: it did not release the lock in %s: systemd tries the start of profile %s again", ErrBusy, m.Timing.GateLockTimeout, name)
 	}
 	return err
 }
 
-// Release removes the claim of a profile whose unit stopped. It takes no lock:
-// a command that holds the lock can wait for the unit to stop.
-func (m *Manager) Release(name string) error {
+// Release removes the claim of a profile whose unit stopped. result and
+// exitCode are SERVICE_RESULT and EXIT_CODE of systemd. It takes no lock: a
+// command that holds the lock can wait for the unit to stop.
+func (m *Manager) Release(name, result, exitCode string) error {
 	if err := registry.ValidateName(name); err != nil {
 		return err
 	}
-	return m.Store.RemoveClaim(name)
+	var mark error
+	switch {
+	// The daemon did not run, for example because the gate did not permit the
+	// start. This says nothing about an earlier run.
+	case exitCode == "":
+	case result == "success":
+		mark = m.Store.ClearUnclean(name)
+	default:
+		mark = m.Store.MarkUnclean(name)
+	}
+	return errors.Join(mark, m.Store.RemoveClaim(name))
 }

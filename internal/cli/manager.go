@@ -11,6 +11,7 @@ import (
 	"github.com/dusansimic/multibird/internal/netbird"
 	"github.com/dusansimic/multibird/internal/platform"
 	"github.com/dusansimic/multibird/internal/registry"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // manager connects the lifecycle to this system.
@@ -35,15 +36,16 @@ func (a *app) manager() (*lifecycle.Manager, *platform.Platform, error) {
 		Resolve: netbird.Resolve,
 		Lock:    store.Lock,
 		Timing:  lifecycle.DefaultTiming(),
+		// Messages have names and errors from servers, also in the journal.
 		Log: func(format string, args ...any) {
-			_, _ = fmt.Fprintf(a.stderr, "multibird: "+format+"\n", args...)
+			_, _ = fmt.Fprintln(a.stderr, "multibird:", text.Lines(fmt.Sprintf(format, args...)))
 		},
 	}, system, nil
 }
 
 // login tells the lifecycle if a user can log in now.
 func (a *app) login() lifecycle.Login {
-	l := lifecycle.Login{Terminal: a.isTerminal(a.stderr), Output: a.stderr}
+	l := lifecycle.Login{Terminal: a.isTerminal(a.stderr), Output: text.NewWriter(a.stderr)}
 	// The user who ran sudo can then read the status without root.
 	if uid, err := strconv.Atoi(os.Getenv("SUDO_UID")); err == nil && uid > 0 {
 		l.Owner = uid

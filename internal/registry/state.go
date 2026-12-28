@@ -157,6 +157,26 @@ func (s *Store) readNetworks(path, profile string) (Networks, error) {
 	return n, nil
 }
 
+// MarkUnclean records that the unit of a profile did not stop cleanly.
+func (s *Store) MarkUnclean(profile string) error {
+	return WriteFile(s.paths.Unclean(profile), nil, 0o644)
+}
+
+// Unclean reports whether the unit of a profile did not stop cleanly since the
+// last clean stop or cleanup.
+func (s *Store) Unclean(profile string) (bool, error) {
+	_, err := os.Stat(s.paths.Unclean(profile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ClearUnclean removes the mark of MarkUnclean.
+func (s *Store) ClearUnclean(profile string) error {
+	return remove(s.paths.Unclean(profile))
+}
+
 func remove(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove: %w", err)

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/dusansimic/multibird/internal/collision"
 	"github.com/dusansimic/multibird/internal/lifecycle"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // statuses reads the status of the named profiles, or of all profiles.
@@ -40,9 +40,7 @@ func (a *app) statuses(cmd *cobra.Command, names []string) ([]lifecycle.ProfileS
 }
 
 func (a *app) printJSON(statuses []lifecycle.ProfileStatus) error {
-	e := json.NewEncoder(a.stdout)
-	e.SetIndent("", "  ")
-	return e.Encode(map[string]any{"profiles": statuses})
+	return a.printValue(map[string]any{"profiles": statuses}, true)
 }
 
 // whyNotStarted is one line about the rejection of the start gate. A collision
@@ -101,7 +99,7 @@ func (a *app) listCommand() *cobra.Command {
 					}
 					routes = strconv.Itoa(selected)
 				}
-				address := s.Address
+				address := text.Line(s.Address)
 				if address == "" {
 					address = "-"
 				}
@@ -111,13 +109,13 @@ func (a *app) listCommand() *cobra.Command {
 				}
 				rows = append(rows, strings.Join([]string{s.Name, s.State, boot, s.Interface, address, peers, routes}, "\t"))
 				for _, r := range s.GuardSkipped {
-					problems = append(problems, fmt.Sprintf("%s: the guard skips the route %s: %s (details: multibird status %s)", s.Name, printable(r.ID), printable(r.Reason), s.Name))
+					problems = append(problems, fmt.Sprintf("%s: the guard skips the route %s: %s (details: multibird status %s)", s.Name, text.Line(r.ID), text.Line(r.Reason), s.Name))
 				}
 				for _, alert := range s.Alerts {
-					problems = append(problems, fmt.Sprintf("%s: warning: %s", s.Name, printable(alert)))
+					problems = append(problems, fmt.Sprintf("%s: warning: %s", s.Name, text.Line(alert)))
 				}
 				if s.State == lifecycle.StateRejected {
-					problems = append(problems, fmt.Sprintf("%s: not started: %s (details: multibird status %s)", s.Name, printable(whyNotStarted(s.Reason)), s.Name))
+					problems = append(problems, fmt.Sprintf("%s: not started: %s (details: multibird status %s)", s.Name, text.Line(whyNotStarted(s.Reason)), s.Name))
 				}
 				if s.Note != "" && !slices.Contains(notes, s.Note) {
 					notes = append(notes, s.Note)
@@ -135,7 +133,7 @@ func (a *app) listCommand() *cobra.Command {
 				}
 			}
 			for _, note := range notes {
-				if _, err := fmt.Fprintln(a.stdout, "Note:", note); err != nil {
+				if _, err := fmt.Fprintln(a.stdout, "Note:", text.Line(note)); err != nil {
 					return err
 				}
 			}
@@ -182,7 +180,7 @@ root, with less details for a user who does not own a profile.`,
 func writeStatus(b *strings.Builder, s lifecycle.ProfileStatus) {
 	line := func(label, value string) {
 		if value != "" {
-			fmt.Fprintf(b, "  %-11s%s\n", label, value)
+			fmt.Fprintf(b, "  %-11s%s\n", label, text.Line(value))
 		}
 	}
 	fmt.Fprintln(b, s.Name)
@@ -199,7 +197,7 @@ func writeStatus(b *strings.Builder, s lifecycle.ProfileStatus) {
 	}
 	label := "routes"
 	for _, r := range s.Routes {
-		value := printable(r.ID) + " " + printable(r.Range+strings.Join(r.Domains, ", "))
+		value := r.ID + " " + r.Range + strings.Join(r.Domains, ", ")
 		switch {
 		case r.SkippedByGuard:
 			value += " (skipped by the guard)"
@@ -211,26 +209,21 @@ func writeStatus(b *strings.Builder, s lifecycle.ProfileStatus) {
 	}
 	label = "guard"
 	for _, r := range s.GuardSkipped {
-		line(label, fmt.Sprintf("skips %s since %s: %s", printable(r.ID), r.Since.Local().Format(time.DateTime), printable(r.Reason)))
+		line(label, fmt.Sprintf("skips %s since %s: %s", r.ID, r.Since.Local().Format(time.DateTime), r.Reason))
 		label = ""
 	}
 	label = "warning"
 	for _, alert := range s.Alerts {
-		line(label, printable(alert))
+		line(label, alert)
 		label = ""
 	}
+	// The reason has more than one line.
+	label = "reason"
 	if s.Reason != "" {
-		line("reason", strings.ReplaceAll(s.Reason, "\n", "\n"+strings.Repeat(" ", 13)))
+		for l := range strings.SplitSeq(s.Reason, "\n") {
+			fmt.Fprintf(b, "  %-11s%s\n", label, text.Line(l))
+			label = ""
+		}
 	}
 	line("note", s.Note)
-}
-
-// printable removes control characters: names come from a remote server.
-func printable(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < ' ' || (r >= 0x7f && r < 0xa0) {
-			return '?'
-		}
-		return r
-	}, s)
 }

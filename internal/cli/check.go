@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/dusansimic/multibird/internal/collision"
 	"github.com/dusansimic/multibird/internal/lifecycle"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 type checkJSON struct {
@@ -72,9 +72,7 @@ func (a *app) printCheck(results []lifecycle.CheckResult, asJSON bool) error {
 			}
 			out.Profiles = append(out.Profiles, j)
 		}
-		e := json.NewEncoder(a.stdout)
-		e.SetIndent("", "  ")
-		return e.Encode(out)
+		return a.printValue(out, true)
 	}
 
 	if len(results) == 0 {
@@ -88,7 +86,7 @@ func (a *app) printCheck(results []lifecycle.CheckResult, asJSON bool) error {
 		}
 		errs = append(errs, a.printReport(*r.Report))
 		for _, g := range r.GuardSkipped {
-			_, err := fmt.Fprintf(a.stdout, "       Not checked: the guard skips the route %s: %s\n", printable(g.ID), printable(g.Reason))
+			_, err := fmt.Fprintf(a.stdout, "       Not checked: the guard skips the route %s: %s\n", text.Line(g.ID), text.Line(g.Reason))
 			errs = append(errs, err)
 		}
 		if r.Source == lifecycle.SourceSnapshot {

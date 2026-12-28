@@ -42,8 +42,18 @@ type probed struct {
 // probe does a dry run of a stopped profile: it connects a daemon without a
 // network interface, reads the networks of the profile and saves them as the
 // snapshot. It does not change the network of the host.
-func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, choice selection) (res probed, err error) {
+//
+// The caller holds the mark of the profile and calls with or without the lock.
+// The lock is free while the daemon connects. After success, the caller has it.
+func (m *Manager) probe(ctx context.Context, l *lock, p registry.Profile, login Login, choice selection) (res probed, err error) {
 	unit := platform.Unit{Profile: p.Name, Probe: true}
+	if err := l.acquire(ctx); err != nil {
+		return res, err
+	}
+	// The daemon must not copy the identity of an old NetBird installation.
+	if err := m.ensureConfig(p); err != nil {
+		return res, err
+	}
 	// A probe that an earlier command left behind has old settings.
 	if err := m.Service.Stop(ctx, unit); err != nil {
 		return res, err
@@ -56,15 +66,24 @@ func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, ch
 	if err := m.Service.Start(ctx, unit); err != nil {
 		return res, err
 	}
+	l.release()
 	status, err := m.waitDaemon(ctx, unit)
 	if err != nil {
 		return res, err
 	}
-	if err := m.connect(ctx, p, status, login); err != nil {
+	keyFile, err := m.connect(ctx, p, status, login)
+	if err != nil {
+		return res, err
+	}
+	if _, _, err := m.relock(ctx, l, p); err != nil {
+		return res, err
+	}
+	// The server knows the identity now, also if a later step fails.
+	if err := m.loggedIn(p.Name, keyFile); err != nil {
 		return res, err
 	}
 
-	r, err := m.stableReading(ctx, unit, m.Timing.StableTimeout)
+	r, err := m.unlockedReading(ctx, l, p, unit)
 	if err != nil {
 		return res, err
 	}
@@ -85,7 +104,7 @@ func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, ch
 		return res, err
 	}
 	res.added = added
-	if r, err = m.stableReading(ctx, unit, m.Timing.StableTimeout); err != nil {
+	if r, err = m.unlockedReading(ctx, l, p, unit); err != nil {
 		return res, err
 	}
 	if err := checkSelection(p.Name, r.networks, choice); err != nil {
@@ -95,19 +114,31 @@ func (m *Manager) probe(ctx context.Context, p registry.Profile, login Login, ch
 	return res, err
 }
 
-// connect runs "netbird up" and keeps the setup key only until it worked.
-func (m *Manager) connect(ctx context.Context, p registry.Profile, status netbird.Status, login Login) error {
+// unlockedReading waits for stable networks of a probe without the lock.
+func (m *Manager) unlockedReading(ctx context.Context, l *lock, p registry.Profile, unit platform.Unit) (reading, error) {
+	l.release()
+	r, err := m.stableReading(ctx, unit, m.Timing.StableTimeout)
+	if err != nil {
+		return r, err
+	}
+	_, _, err = m.relock(ctx, l, p)
+	return r, err
+}
+
+// connect runs "netbird up". It returns the file of the setup key that it used,
+// or an empty string. It changes no state of multibird.
+func (m *Manager) connect(ctx context.Context, p registry.Profile, status netbird.Status, login Login) (string, error) {
 	keyFile := m.Paths.SetupKey(p.Name)
 	if _, err := os.Stat(keyFile); errors.Is(err, fs.ErrNotExist) {
 		keyFile = ""
 	} else if err != nil {
-		return fmt.Errorf("read the setup key: %w", err)
+		return "", fmt.Errorf("read the setup key: %w", err)
 	}
 
 	canLogin := login.Terminal || keyFile != ""
 	noLogin := fmt.Errorf("profile %s: %w, and there is no setup key and no terminal", p.Name, ErrLoginRequired)
 	if !canLogin && needsLogin(status.Status) {
-		return noLogin
+		return "", noLogin
 	}
 
 	upCtx, cancel := context.WithCancelCause(ctx)
@@ -156,21 +187,25 @@ func (m *Manager) connect(ctx context.Context, p registry.Profile, status netbir
 		cause := context.Cause(upCtx)
 		switch {
 		case ctx.Err() != nil:
-			return ctx.Err()
+			return "", ctx.Err()
 		case errors.Is(cause, ErrLoginRequired):
-			return cause
+			return "", cause
 		case errors.Is(cause, context.DeadlineExceeded):
 			// The status tells if the user did not log in in time.
 			if s, statusErr := d.Status(ctx); statusErr == nil && needsLogin(s.Status) {
-				return fmt.Errorf("profile %s: %w: no login in %s", p.Name, ErrLoginRequired, m.Timing.LoginTimeout)
+				return "", fmt.Errorf("profile %s: %w: no login in %s", p.Name, ErrLoginRequired, m.Timing.LoginTimeout)
 			}
-			return fmt.Errorf("profile %s: netbird up did not end in %s: %w", p.Name, m.Timing.LoginTimeout, err)
+			return "", fmt.Errorf("profile %s: netbird up did not end in %s: %w", p.Name, m.Timing.LoginTimeout, err)
 		default:
-			return fmt.Errorf("profile %s: %w", p.Name, err)
+			return "", fmt.Errorf("profile %s: %w", p.Name, err)
 		}
 	}
+	return keyFile, nil
+}
 
-	if err := m.Store.MarkLoggedIn(p.Name); err != nil {
+// loggedIn records a login and removes the setup key that it used.
+func (m *Manager) loggedIn(profile, keyFile string) error {
+	if err := m.Store.MarkLoggedIn(profile); err != nil {
 		return err
 	}
 	if keyFile != "" {

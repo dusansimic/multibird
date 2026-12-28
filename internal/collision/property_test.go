@@ -36,12 +36,13 @@ func claimsFromBytes(data []byte) (candidate, host []Claim, opts Options) {
 			bits = []int{0, 80, 104, 112, 120, 128}[data[4]%6]
 		}
 		c := Claim{
-			Prefix:  netip.PrefixFrom(addr, bits), // not valid if bits is too large
-			Kind:    kinds[int(data[5])%len(kinds)],
-			Profile: []string{"", "work", "home", "lab"}[data[6]%4],
-			Stopped: data[6]&4 != 0,
-			RouteID: []string{"", "r1", "r2"}[int(data[6]>>3)%3],
-			Label:   []string{"", "one", "two"}[int(data[3])%3],
+			Prefix:    netip.PrefixFrom(addr, bits), // not valid if bits is too large
+			Kind:      kinds[int(data[5])%len(kinds)],
+			Profile:   []string{"", "work", "home", "lab"}[data[6]%4],
+			Stopped:   data[6]&4 != 0,
+			RouteID:   []string{"", "r1", "r2"}[int(data[6]>>3)%3],
+			Label:     []string{"", "one", "two"}[int(data[3])%3],
+			AfterMain: data[5]&0x80 != 0,
 		}
 		switch data[6] >> 6 {
 		case 0:

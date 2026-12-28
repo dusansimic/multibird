@@ -71,39 +71,60 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 	}
 	defer l.release()
 
-	reg, p, err := m.profile(name)
+	_, p, err := m.profile(name)
 	if err != nil {
 		return res, err
 	}
 	res.Profile = p
 	unit := platform.Unit{Profile: name}
 
-	// The guard leaves the profile alone until this command ends.
-	release, err := m.Store.Hold(name)
+	// The guard leaves the profile alone until this command ends, and other
+	// commands wait.
+	release, err := m.hold(ctx, l, name)
 	if err != nil {
 		return res, err
 	}
 	defer release()
+	// The wait can have changed everything.
+	if _, p, err = m.profile(name); err != nil {
+		return res, err
+	}
 
 	state, err := m.Service.State(ctx, unit)
 	if err != nil {
 		return res, err
 	}
 	if running(state) {
-		status, keep, err := m.runningStatus(ctx, unit, o.Terminal)
-		if err != nil || keep {
-			res.AlreadyRunning, res.Status = keep, status
-			if err == nil && len(o.SkipRoutes)+len(o.UseRoutes)+len(o.AllowOverlaps) > 0 {
-				err = m.reselect(ctx, reg, p, o, &res)
-			}
-			return res, err
+		// The unit can restart, and its gate takes the lock.
+		l.release()
+		status, keep, statusErr := m.runningStatus(ctx, unit, o.Terminal)
+		if _, p, err = m.relock(ctx, l, p); err != nil {
+			return res, errors.Join(statusErr, err)
 		}
-		m.logf("profile %s runs, but its status is %q: stopping it for a new check", name, status.Status)
-		if err := m.Service.Stop(ctx, unit); err != nil {
-			return res, err
+		if state, err = m.Service.State(ctx, unit); err != nil {
+			return res, errors.Join(statusErr, err)
+		}
+		// A unit that the gate did not permit to restart gets a new start.
+		if running(state) {
+			if statusErr != nil || keep {
+				res.AlreadyRunning, res.Status = keep, status
+				if statusErr == nil && len(o.SkipRoutes)+len(o.UseRoutes)+len(o.AllowOverlaps) > 0 {
+					statusErr = m.reselect(ctx, l, p, o, &res)
+				}
+				return res, statusErr
+			}
+			m.logf("profile %s runs, but its status is %q: stopping it for a new check", name, status.Status)
+			if err := m.Service.Stop(ctx, unit); err != nil {
+				return res, err
+			}
 		}
 	}
 
+	if !running(state) {
+		if err := m.cleanAfterCrash(ctx, name); err != nil {
+			return res, err
+		}
+	}
 	if state.Active == platform.StateInactive {
 		if err := m.interfaceIsFree(ctx, p); err != nil {
 			return res, err
@@ -113,7 +134,7 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 	if err := m.checkHost(ctx); err != nil {
 		return res, err
 	}
-	dry, err := m.probe(ctx, p, o.Login, selection{skip: o.SkipRoutes, use: o.UseRoutes})
+	dry, err := m.probe(ctx, l, p, o.Login, selection{skip: o.SkipRoutes, use: o.UseRoutes})
 	// A failed start must not leave a route selected: the next start, also at
 	// boot, would have it.
 	defer func() {
@@ -126,10 +147,15 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 			err = errors.Join(err, lockErr)
 			return
 		}
-		if _, restoreErr := m.probe(ctx, p, o.Login, selection{skip: dry.added}); restoreErr != nil {
+		if _, restoreErr := m.probe(ctx, l, p, o.Login, selection{skip: dry.added}); restoreErr != nil {
 			err = errors.Join(err, fmt.Errorf("profile %s still uses the networks %s: %w", name, strings.Join(dry.added, ", "), restoreErr))
 		}
 	}()
+	if err != nil {
+		return res, err
+	}
+	// The lock was free during the login.
+	reg, p, err := m.profile(name)
 	if err != nil {
 		return res, err
 	}
@@ -211,6 +237,12 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 	if err := m.waitInterface(ctx, p, live); err != nil {
 		return res, err
 	}
+	// NetBird can install more than its list shows.
+	hidden, err := m.hiddenRoutes(ctx, p, live)
+	if err != nil {
+		return res, err
+	}
+	live = append(live, hidden...)
 
 	// The networks can differ from the dry run, and another profile can have
 	// started in the meantime.
@@ -228,9 +260,13 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 		return res, err
 	}
 	if blocked(final) {
-		final.Starting = true
+		final.Starting, final.Stopped = true, true
 		res.Report = &final
-		return res, fmt.Errorf("profile %s: %w after the start, stopped it again", name, ErrCollision)
+		// The gate needs these networks at the next start of the unit.
+		return res, errors.Join(
+			fmt.Errorf("profile %s: %w after the start, stopped it again", name, ErrCollision),
+			m.Store.SaveSnapshot(registry.NewNetworks(name, live)),
+		)
 	}
 	if err := m.forgetRoutes(name, o.UseRoutes); err != nil {
 		return res, err
@@ -243,14 +279,24 @@ func (m *Manager) up(ctx context.Context, name string, o UpOptions) (res UpResul
 
 // reselect changes the routes of a profile that runs. A route that the profile
 // uses again is checked before the daemon installs it.
-func (m *Manager) reselect(ctx context.Context, reg *registry.Registry, p registry.Profile, o UpOptions, res *UpResult) error {
+func (m *Manager) reselect(ctx context.Context, l *lock, p registry.Profile, o UpOptions, res *UpResult) error {
 	choice := selection{skip: o.SkipRoutes, use: o.UseRoutes}
 	unit := platform.Unit{Profile: p.Name}
-	r, err := m.stableReading(ctx, unit, m.Timing.ConnectTimeout)
-	if err != nil {
-		return err
+	var reg *registry.Registry
+	var others []collision.Claim
+	// read waits for stable networks without the lock.
+	read := func() (r reading, err error) {
+		l.release()
+		if r, err = m.stableReading(ctx, unit, m.Timing.ConnectTimeout); err != nil {
+			return r, err
+		}
+		if reg, p, err = m.relock(ctx, l, p); err != nil {
+			return r, err
+		}
+		others, err = m.otherClaims(reg, p.Name)
+		return r, err
 	}
-	others, err := m.otherClaims(reg, p.Name)
+	r, err := read()
 	if err != nil {
 		return err
 	}
@@ -295,7 +341,7 @@ func (m *Manager) reselect(ctx context.Context, reg *registry.Registry, p regist
 	if err := m.apply(ctx, p.Name, r, choice); err != nil {
 		return err
 	}
-	if r, err = m.stableReading(ctx, unit, m.Timing.ConnectTimeout); err != nil {
+	if r, err = read(); err != nil {
 		return err
 	}
 	if err := checkSelection(p.Name, r.networks, choice); err != nil {
@@ -326,6 +372,11 @@ func (m *Manager) reselect(ctx context.Context, reg *registry.Registry, p regist
 	if err != nil {
 		return err
 	}
+	hidden, err := m.hiddenRoutes(ctx, p, claims)
+	if err != nil {
+		return err
+	}
+	claims = append(claims, hidden...)
 	if err := m.forgetRoutes(p.Name, slices.Concat(choice.skip, choice.use)); err != nil {
 		return err
 	}
@@ -341,11 +392,11 @@ func (m *Manager) reselect(ctx context.Context, reg *registry.Registry, p regist
 // interfaceIsFree fails if the interface of a stopped profile exists. It can
 // belong to another NetBird setup of the user, which the new daemon would break.
 func (m *Manager) interfaceIsFree(ctx context.Context, p registry.Profile) error {
-	host, err := m.HostNet.Claims(ctx, nil)
+	exists, err := m.HostNet.HasInterface(ctx, p.Interface())
 	if err != nil {
-		return fmt.Errorf("read the networks of the host: %w", err)
+		return err
 	}
-	if slices.ContainsFunc(host, func(h collision.Claim) bool { return h.Interface == p.Interface() }) {
+	if exists {
 		return fmt.Errorf("profile %s: the interface %s exists already, and multibird did not start it. Stop the program that uses it, or use another profile name (sudo multibird doctor shows more)", p.Name, p.Interface())
 	}
 	return nil

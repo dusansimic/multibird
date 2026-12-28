@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -42,28 +43,90 @@ func (h *netlinkHostNet) Claims(ctx context.Context, exclude []string) ([]collis
 	if err != nil {
 		return nil, fmt.Errorf("list addresses: %w", err)
 	}
-	var routes []netlink.Route
+	t := newInterfaceTable(links, exclude)
+	var routeClaims []collision.Claim
 	// One dump for each family: FAMILY_ALL also gives multicast and MPLS routes.
-	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		r, err := dump(ctx, func() ([]netlink.Route, error) {
-			// Without the table filter, the list has only the main table.
-			filter := &netlink.Route{Table: unix.RT_TABLE_UNSPEC}
-			return netlink.RouteListFiltered(family, filter, netlink.RT_FILTER_TABLE)
-		})
+	for _, family := range families {
+		rules, err := dump(ctx, func() ([]netlink.Rule, error) { return netlink.RuleList(family) })
 		if err != nil {
-			return nil, fmt.Errorf("list routes: %w", err)
+			return nil, fmt.Errorf("list routing rules: %w", err)
 		}
-		routes = append(routes, r...)
+		routes, err := listRoutes(ctx, family, unix.RT_TABLE_UNSPEC)
+		if err != nil {
+			return nil, err
+		}
+		routeClaims = append(routeClaims, t.routeClaims(routes, laterTables(rules))...)
 	}
 	servers, err := h.dnsServers()
 	if err != nil {
 		return nil, err
 	}
 
-	t := newInterfaceTable(links, exclude)
 	addrClaims, excludedSubnets := t.addressClaims(addrs)
-	claims := slices.Concat(addrClaims, t.routeClaims(routes), dnsClaims(servers, excludedSubnets))
+	claims := slices.Concat(addrClaims, routeClaims, dnsClaims(servers, excludedSubnets))
 	return claims, nil
+}
+
+var families = []int{netlink.FAMILY_V4, netlink.FAMILY_V6}
+
+// listRoutes returns the routes of one family in one table, or in all tables
+// for RT_TABLE_UNSPEC.
+func listRoutes(ctx context.Context, family, table int) ([]netlink.Route, error) {
+	routes, err := dump(ctx, func() ([]netlink.Route, error) {
+		// Without the table filter, the list has only the main table.
+		return netlink.RouteListFiltered(family, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list routes: %w", err)
+	}
+	return routes, nil
+}
+
+// HasInterface implements HostNet.
+func (h *netlinkHostNet) HasInterface(ctx context.Context, iface string) (bool, error) {
+	links, err := dump(ctx, netlink.LinkList)
+	if err != nil {
+		return false, fmt.Errorf("list interfaces: %w", err)
+	}
+	return slices.ContainsFunc(links, func(l netlink.Link) bool { return l.Attrs().Name == iface }), nil
+}
+
+// Routes implements HostNet.
+func (h *netlinkHostNet) Routes(ctx context.Context, iface string) ([]netip.Prefix, error) {
+	links, err := dump(ctx, netlink.LinkList)
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	t := newInterfaceTable(links, nil)
+	var out []netip.Prefix
+	for _, family := range families {
+		routes, err := listRoutes(ctx, family, unix.RT_TABLE_MAIN)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range routes {
+			dst, ok := prefixOf(r.Dst)
+			uses := slices.ContainsFunc(nextHops(r), func(h nextHop) bool { return t.name(h.link) == iface })
+			if r.Type == unix.RTN_UNICAST && ok && !collision.Ignored(dst) && uses {
+				out = append(out, dst)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int {
+		return cmp.Or(a.Addr().Compare(b.Addr()), cmp.Compare(a.Bits(), b.Bits()))
+	})
+	return slices.Compact(out), nil
+}
+
+func nextHops(r netlink.Route) []nextHop {
+	if len(r.MultiPath) == 0 {
+		return []nextHop{{link: r.LinkIndex, gw: r.Gw, via: r.Via}}
+	}
+	hops := make([]nextHop, 0, len(r.MultiPath))
+	for _, h := range r.MultiPath {
+		hops = append(hops, nextHop{link: h.LinkIndex, gw: h.Gw, via: h.Via})
+	}
+	return hops
 }
 
 // dump runs a netlink dump again if its result can be incomplete.
@@ -192,8 +255,9 @@ type nextHop struct {
 }
 
 // routeClaims returns the destination of each route and the gateway of each
-// default route, from all tables except local.
-func (t interfaceTable) routeClaims(routes []netlink.Route) []collision.Claim {
+// default route, from all tables except local. later has the tables that the
+// kernel reads after the main table.
+func (t interfaceTable) routeClaims(routes []netlink.Route, later map[int]bool) []collision.Claim {
 	var claims []collision.Claim
 	for _, r := range routes {
 		if r.Table == unix.RT_TABLE_LOCAL {
@@ -217,13 +281,7 @@ func (t interfaceTable) routeClaims(routes []netlink.Route) []collision.Claim {
 			label += " in table " + strconv.Itoa(r.Table)
 		}
 
-		hops := []nextHop{{link: r.LinkIndex, gw: r.Gw, via: r.Via}}
-		if len(r.MultiPath) > 0 {
-			hops = hops[:0]
-			for _, h := range r.MultiPath {
-				hops = append(hops, nextHop{link: h.LinkIndex, gw: h.Gw, via: h.Via})
-			}
-		}
+		hops := nextHops(r)
 		// The kernel reports a route that rejects traffic on the loopback
 		// interface. This interface has no meaning for it.
 		if rejects {
@@ -242,6 +300,7 @@ func (t interfaceTable) routeClaims(routes []netlink.Route) []collision.Claim {
 			if !collision.Ignored(dst) {
 				claims = append(claims, collision.Claim{
 					Prefix: dst, Kind: collision.KindRoute, Interface: t.name(hops[0].link), Label: label,
+					AfterMain: later[r.Table],
 				})
 			}
 			continue

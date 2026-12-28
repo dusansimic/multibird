@@ -111,6 +111,15 @@ func (n namespace) route(r netlink.Route) {
 	n.check(fmt.Sprintf("add route %v", r), netlink.RouteAdd(&r))
 }
 
+// rule adds a routing rule.
+func (n namespace) rule(family, priority, table int, change func(*netlink.Rule)) {
+	n.t.Helper()
+	r := netlink.NewRule()
+	r.Family, r.Priority, r.Table = family, priority, table
+	change(r)
+	n.check(fmt.Sprintf("add rule %v", r), netlink.RuleAdd(r))
+}
+
 func dummy(name string) netlink.Link {
 	return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
 }
@@ -200,6 +209,21 @@ func testHostNet(t *testing.T) {
 		{LinkIndex: l0, Gw: gw4},
 	}})
 
+	// The rules of the normal NetBird service (105 and 110) and of Tailscale
+	// (5270). Its table 52 and table 7120 come after the main table. Table 204
+	// comes before it for one source.
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		n.rule(family, 105, unix.RT_TABLE_MAIN, func(r *netlink.Rule) { r.SuppressPrefixlen = 0 })
+		n.rule(family, 110, 7120, func(r *netlink.Rule) {
+			mask := uint32(0xffffffff)
+			r.Invert, r.Mark, r.Mask = true, 0x1bd00, &mask
+		})
+		n.rule(family, 5270, 52, func(*netlink.Rule) {})
+	}
+	n.rule(netlink.FAMILY_V4, 90, 204, func(r *netlink.Rule) { r.Src = dst("192.168.2.0/24") })
+	n.route(netlink.Route{LinkIndex: wt0.Attrs().Index, Table: 52, Dst: dst("10.52.0.0/16")})
+	n.route(netlink.Route{LinkIndex: l1, Table: 204, Dst: dst("10.54.0.0/16")})
+
 	root := t.TempDir()
 	paths := NewPaths(root)
 	n.check("make directory", os.MkdirAll(filepath.Dir(paths.ResolvedConf()), 0o700))
@@ -230,15 +254,17 @@ func testHostNet(t *testing.T) {
 
 		"route 10.20.0.0/16 lan0 route",
 		"route 2001:db8:20::/48 lan0 route",
-		"route 10.71.0.0/16 wt0 route in table 7120",
-		"route fd00:7120::/64 wt0 route in table 7120",
+		"route 10.71.0.0/16 wt0 route in table 7120 after-main",
+		"route fd00:7120::/64 wt0 route in table 7120 after-main",
+		"route 10.52.0.0/16 wt0 route in table 52 after-main",
+		"route 10.54.0.0/16 lan1 route in table 204",
 		"route 10.30.0.0/16 lan0 route in table 100000",
 		"route 10.40.0.0/16 lan0 route",
 		"route 10.73.0.0/16 lan0 route",
 		"route 10.50.0.0/16  blackhole route",
 		"route 10.60.0.0/16  unreachable route",
 		"route fd00:60::/64  prohibit route",
-		"route fd00:50::/64  blackhole route in table 7120",
+		"route fd00:50::/64  blackhole route in table 7120 after-main",
 
 		"gateway 192.168.1.1/32 lan0 default gateway",
 		"gateway 2001:db8:1::1/128 lan0 default gateway",
@@ -266,6 +292,25 @@ func testHostNet(t *testing.T) {
 
 	assertClaims(t, platform.HostNet, []string{"wt-work", "not-there"}, want)
 	assertClaims(t, platform.HostNet, nil, all)
+
+	// An interface without an address also exists.
+	n.link(dummy("wt-empty"), false)
+	for iface, want := range map[string]bool{"wt-empty": true, "wt-work": true, "not-there": false} {
+		if got, err := platform.HostNet.HasInterface(t.Context(), iface); err != nil || got != want {
+			t.Errorf("HasInterface(%s) = %v, %v, want %v", iface, got, err, want)
+		}
+	}
+
+	// The routes of one interface in the main table.
+	routes, err := platform.HostNet.Routes(t.Context(), "wt-work")
+	n.check("list the routes of wt-work", err)
+	got := fmt.Sprint(routes)
+	if want := "[10.72.0.0/16 10.73.0.0/16 100.71.0.0/16 fd00:71::/64]"; got != want {
+		t.Errorf("Routes(wt-work) = %s, want %s", got, want)
+	}
+	if routes, err = platform.HostNet.Routes(t.Context(), "not-there"); err != nil || len(routes) != 0 {
+		t.Errorf("Routes(not-there) = %v, %v", routes, err)
+	}
 }
 
 func assertClaims(t *testing.T, h HostNet, exclude, want []string) {
@@ -294,5 +339,9 @@ func assertClaims(t *testing.T, h HostNet, exclude, want []string) {
 }
 
 func claimText(c collision.Claim) string {
-	return fmt.Sprintf("%s %s %s %s", c.Kind, c.Prefix, c.Interface, c.Label)
+	s := fmt.Sprintf("%s %s %s %s", c.Kind, c.Prefix, c.Interface, c.Label)
+	if c.AfterMain {
+		s += " after-main"
+	}
+	return s
 }

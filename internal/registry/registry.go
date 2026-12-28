@@ -27,6 +27,9 @@ const BasePort = 51830
 // ErrNotFound is the error for a profile that is not in the registry.
 var ErrNotFound = errors.New("unknown profile")
 
+// ErrBusy means that another command works on a profile.
+var ErrBusy = errors.New("another multibird command works on the profile")
+
 var (
 	// A Linux interface name has at most 15 characters, and "wt-" uses 3.
 	namePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,10}[a-z0-9])?$`)

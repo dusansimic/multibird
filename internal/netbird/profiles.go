@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // This file reads the profile files of NetBird, as client/internal/
@@ -101,16 +104,7 @@ func (p StoredProfile) ShortID() string {
 }
 
 func (p StoredProfile) String() string {
-	return fmt.Sprintf("%s (ID %s)", printable(p.Name), p.ShortID())
-}
-
-func printable(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) {
-			return r
-		}
-		return '?'
-	}, s)
+	return fmt.Sprintf("%s (ID %s)", text.Line(p.Name), p.ShortID())
 }
 
 // StoredProfiles returns the profiles in a state directory: default.json, and
@@ -239,4 +233,32 @@ func list(profiles []StoredProfile) string {
 	}
 	slices.Sort(names)
 	return strings.Join(names, ", ")
+}
+
+// NewConfig returns the profile file of a profile that never started. It has no
+// key, so the daemon makes one at its first start. Without a file, the daemon
+// copies the one of an old NetBird installation, /etc/netbird/config.json, and
+// takes its identity. An empty management URL means the one of NetBird.
+func NewConfig(iface string, port int, managementURL string) ([]byte, error) {
+	file := struct {
+		WgIface       string
+		WgPort        int
+		ManagementURL *url.URL `json:",omitempty"`
+	}{WgIface: iface, WgPort: port}
+	if managementURL != "" {
+		u, err := url.Parse(managementURL)
+		if err != nil {
+			return nil, fmt.Errorf("management URL: %w", err)
+		}
+		// As NetBird writes it.
+		if defaultPort := map[string]string{"http": "80", "https": "443"}[u.Scheme]; u.Port() == "" && defaultPort != "" {
+			u.Host = net.JoinHostPort(u.Hostname(), defaultPort)
+		}
+		file.ManagementURL = u
+	}
+	data, err := json.MarshalIndent(file, "", "    ")
+	if err != nil {
+		return nil, fmt.Errorf("write the NetBird profile: %w", err)
+	}
+	return append(data, '\n'), nil
 }

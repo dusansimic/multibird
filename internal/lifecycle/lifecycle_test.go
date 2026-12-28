@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,14 +276,14 @@ func TestUpLogin(t *testing.T) {
 	t.Run("login appears during netbird up", func(t *testing.T) {
 		w := newWorld(t)
 		w.removeKey("a")
-		needs := false
+		var needs atomic.Bool
 		w.onStatus = func(_ string, s *netbird.Status) {
-			if !needs {
+			if !needs.Load() {
 				s.Status = netbird.StatusConnecting
 			}
 		}
 		w.onUp = func(ctx context.Context, _ string) error {
-			needs = true
+			needs.Store(true)
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -416,7 +417,7 @@ func TestGate(t *testing.T) {
 		if _, err := w.m.Store.Claim("a"); err != nil {
 			t.Errorf("claim: %v", err)
 		}
-		if err := w.m.Release("a"); err != nil {
+		if err := w.m.Release("a", "success", "killed"); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := w.m.Store.Claim("a"); !errors.Is(err, fs.ErrNotExist) {

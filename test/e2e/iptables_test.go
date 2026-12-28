@@ -173,7 +173,15 @@ func TestWithIptablesRules(t *testing.T) {
 	}
 	assertBoth()
 
+	// Two rules of the user that are the same as the one of NetBird. At its
+	// stop, the daemon removes its own rule and sometimes one of these too
+	// (NetBird does this itself). multibird would remove all of them, so it must
+	// not remove any.
+	const mine = "INPUT -i wt-a -j ACCEPT"
+	h.run("sh", "-c", "iptables -A "+mine+" && iptables -A "+mine)
 	h.expect(0, "multibird", "down", "a")
+	h.run("sh", "-c", "iptables -C "+mine)
+	h.run("sh", "-c", "while iptables -D "+mine+" 2>/dev/null; do :; done")
 	h.assertAcceptRules("b")
 	h.assertInbound("b", b)
 	for _, firewall := range firewalls {

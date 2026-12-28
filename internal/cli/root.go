@@ -9,6 +9,8 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // rootAnnotation marks a command that changes the system. It runs again through
@@ -61,9 +63,14 @@ func (a *app) execute(ctx context.Context, version string, args []string) int {
 	case ctx.Err() != nil:
 		_, _ = fmt.Fprintln(a.stderr, "multibird: interrupted")
 	default:
-		_, _ = fmt.Fprintln(a.stderr, "multibird:", err)
+		a.printError(err)
 	}
 	return exitCode(err)
+}
+
+// printError writes an error. Its text can come from a daemon or a server.
+func (a *app) printError(err error) {
+	_, _ = fmt.Fprintln(a.stderr, "multibird:", text.Lines(err.Error()))
 }
 
 func (a *app) command(version string, args []string) *cobra.Command {

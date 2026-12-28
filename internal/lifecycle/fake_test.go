@@ -25,6 +25,12 @@ var errBoom = errors.New("boom")
 type network struct {
 	overlay string
 	routes  []netbird.Network
+	// more has other ranges of a route identifier. NetBird installs all of
+	// them, but its list shows one range, and seldom one of these.
+	more map[string][]string
+	// unlisted are routes on the interface that the list never shows.
+	unlisted []netip.Prefix
+	lists    int
 }
 
 // world is a fake host with NetBird daemons. Its service runs the real gate and
@@ -68,6 +74,8 @@ type world struct {
 	guardStopped bool
 	// lockBusy means that another process holds the lock and keeps it.
 	lockBusy bool
+	// bare are interfaces without any address or route.
+	bare []string
 }
 
 func newWorld(t *testing.T) *world {
@@ -276,7 +284,7 @@ func (w *world) Start(ctx context.Context, u platform.Unit) error {
 	if !u.Probe {
 		if err := w.m.Gate(context.WithoutCancel(ctx), u.Profile); err != nil {
 			// As systemd does for a unit that the gate skips.
-			return w.m.Release(u.Profile)
+			return w.m.Release(u.Profile, "exec-condition", "")
 		}
 	}
 	w.setState(u, platform.StateActive)
@@ -293,7 +301,7 @@ func (w *world) Stop(ctx context.Context, u platform.Unit) error {
 	w.record("stop %s", unitName(u))
 	w.setState(u, platform.StateInactive)
 	if !u.Probe {
-		return w.m.Release(u.Profile)
+		return w.m.Release(u.Profile, "success", "killed")
 	}
 	return nil
 }
@@ -325,6 +333,36 @@ func (w *world) Claims(_ context.Context, exclude []string) ([]collision.Claim, 
 		w.mu.Unlock()
 	}
 	return claims, nil
+}
+
+// HasInterface reports the interfaces of the host, also those without claims.
+func (w *world) HasInterface(ctx context.Context, iface string) (bool, error) {
+	claims, err := w.Claims(ctx, nil)
+	return slices.Contains(w.bare, iface) ||
+		slices.ContainsFunc(claims, func(c collision.Claim) bool { return c.Interface == iface }), err
+}
+
+// Routes has what the kernel has on the interface of a profile that runs.
+func (w *world) Routes(_ context.Context, iface string) ([]netip.Prefix, error) {
+	name := strings.TrimPrefix(iface, "wt-")
+	n, ok := w.networks[name]
+	if !ok || w.noInterface || w.state(platform.Unit{Profile: name}) != platform.StateActive {
+		return nil, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []netip.Prefix{netip.MustParsePrefix(n.overlay).Masked()}
+	for _, r := range n.routes {
+		if !r.Selected {
+			continue
+		}
+		for _, s := range append([]string{r.Range}, n.more[r.ID]...) {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				out = append(out, p)
+			}
+		}
+	}
+	return append(out, n.unlisted...), nil
 }
 
 func (w *world) Check(context.Context) ([]platform.Problem, error) {
@@ -361,6 +399,12 @@ func (w *world) ClaimOwner(_ context.Context, socket string, uid int) error {
 	return w.claimErr
 }
 
+func (w *world) isSilent(profile string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.silent[profile]
+}
+
 type daemon struct {
 	w       *world
 	profile string
@@ -368,7 +412,7 @@ type daemon struct {
 
 func (d daemon) Status(context.Context) (netbird.Status, error) {
 	w := d.w
-	if w.silent[d.profile] {
+	if w.isSilent(d.profile) {
 		return netbird.Status{}, errors.New("no answer")
 	}
 	if w.state(platform.Unit{Profile: d.profile}) != platform.StateActive &&
@@ -394,12 +438,22 @@ func (d daemon) Status(context.Context) (netbird.Status, error) {
 }
 
 func (d daemon) Networks(context.Context) ([]netbird.Network, error) {
-	if d.w.silent[d.profile] {
+	if d.w.isSilent(d.profile) {
 		return nil, errors.New("no answer")
 	}
 	d.w.mu.Lock()
 	defer d.w.mu.Unlock()
-	return slices.Clone(d.w.networks[d.profile].routes), nil
+	n := d.w.networks[d.profile]
+	n.lists++
+	routes := slices.Clone(n.routes)
+	for i, r := range routes {
+		// As NetBird does, at random: here the list mostly has the first
+		// range, and each 8th time another one.
+		if more := n.more[r.ID]; len(more) > 0 && n.lists%8 == 0 {
+			routes[i].Range = more[n.lists/8%len(more)]
+		}
+	}
+	return routes, nil
 }
 
 func (d daemon) DeselectNetworks(_ context.Context, ids []string) error {

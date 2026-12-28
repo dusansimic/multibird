@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/dusansimic/multibird/internal/doctor"
 	"github.com/dusansimic/multibird/internal/netbird"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 func (a *app) doctorCommand() *cobra.Command {
@@ -65,11 +65,8 @@ fails.`,
 
 func (a *app) printDoctor(results []doctor.Result, asJSON bool) error {
 	if asJSON {
-		e := json.NewEncoder(a.stdout)
-		e.SetIndent("", "  ")
 		// Fixes have commands with quotes and brackets.
-		e.SetEscapeHTML(false)
-		return e.Encode(map[string]any{"checks": results})
+		return a.printValue(map[string]any{"checks": results}, false)
 	}
 	color := !a.noColor && os.Getenv("NO_COLOR") == "" && a.isTerminal(a.stdout)
 	var b strings.Builder
@@ -84,12 +81,12 @@ func (a *app) printDoctor(results []doctor.Result, asJSON bool) error {
 				status = yellow + status + reset
 			}
 		}
-		fmt.Fprintf(&b, "%s %-10s %s\n", status, r.Check, printable(r.Summary))
+		fmt.Fprintf(&b, "%s %-10s %s\n", status, r.Check, text.Line(r.Summary))
 		if r.Fix != "" {
-			fmt.Fprintf(&b, "%sfix: %s\n", indent, printable(r.Fix))
+			fmt.Fprintf(&b, "%sfix: %s\n", indent, text.Line(r.Fix))
 		}
 		for _, c := range r.Commands {
-			fmt.Fprintf(&b, "%s  %s\n", indent, printable(c))
+			fmt.Fprintf(&b, "%s  %s\n", indent, text.Line(c))
 		}
 	}
 	_, err := fmt.Fprint(a.stdout, b.String())

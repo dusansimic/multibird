@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -9,7 +10,8 @@ import (
 )
 
 // gateCommand is the ExecCondition of a unit. An exit code from 1 to 254 makes
-// systemd skip the start without a failure, so it must never be 255.
+// systemd skip the start without a failure. Only if the gate could not take the
+// lock, it ends with 255: systemd then tries the start again.
 func (a *app) gateCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:    "gate <name>",
@@ -43,7 +45,7 @@ func (a *app) releaseCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return m.Release(args[0])
+			return m.Release(args[0], os.Getenv("SERVICE_RESULT"), os.Getenv("EXIT_CODE"))
 		},
 	}
 }

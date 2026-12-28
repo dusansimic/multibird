@@ -85,8 +85,13 @@ func (m *Manager) Check(ctx context.Context, names []string, o CheckOptions) ([]
 	results := make([]CheckResult, len(profiles))
 	claims := map[string][]collision.Claim{}
 	for i, p := range profiles {
+		release, err := m.hold(ctx, l, p.Name)
+		if err != nil {
+			return nil, err
+		}
 		results[i] = CheckResult{Profile: p.Name, GuardSkipped: m.guardRemoved(p.Name)}
-		c, err := m.currentClaims(ctx, p, o.Login, &results[i])
+		c, err := m.currentClaims(ctx, l, p, o.Login, &results[i])
+		release()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -94,6 +99,13 @@ func (m *Manager) Check(ctx context.Context, names []string, o CheckOptions) ([]
 		if c != nil {
 			claims[p.Name] = c
 		}
+	}
+	// The lock was free during the reads.
+	if err := l.acquire(ctx); err != nil {
+		return nil, err
+	}
+	if reg, err = m.Store.Load(); err != nil {
+		return nil, err
 	}
 
 	var errs []error
@@ -114,7 +126,14 @@ func (m *Manager) Check(ctx context.Context, names []string, o CheckOptions) ([]
 		others = slices.DeleteFunc(others, func(c collision.Claim) bool { return claims[c.Profile] != nil })
 		for _, other := range results {
 			if other.Profile != p.Name {
-				others = append(others, markStopped(claims[other.Profile], other.Source != SourceLive)...)
+				o, err := reg.Get(other.Profile)
+				if errors.Is(err, registry.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				others = append(others, markStopped(unaccepted(o, claims[other.Profile]), other.Source != SourceLive)...)
 			}
 		}
 		report, err := m.compare(ctx, p, own, others, collision.Options{Strict: o.Strict})
@@ -132,8 +151,12 @@ func (m *Manager) Check(ctx context.Context, names []string, o CheckOptions) ([]
 
 // currentClaims returns the claims of a profile. It can return both claims from
 // a snapshot and the error that made the snapshot necessary.
-func (m *Manager) currentClaims(ctx context.Context, p registry.Profile, login Login, res *CheckResult) ([]collision.Claim, error) {
+func (m *Manager) currentClaims(ctx context.Context, l *lock, p registry.Profile, login Login, res *CheckResult) ([]collision.Claim, error) {
 	unit := platform.Unit{Profile: p.Name}
+	// The profile can be gone after the wait for its mark.
+	if _, _, err := m.relock(ctx, l, p); err != nil {
+		return nil, err
+	}
 	state, err := m.Service.State(ctx, unit)
 	if err != nil {
 		return nil, err
@@ -142,11 +165,11 @@ func (m *Manager) currentClaims(ctx context.Context, p registry.Profile, login L
 	var claims []collision.Claim
 	if running(state) {
 		res.Source = SourceLive
-		claims, err = m.liveClaims(ctx, unit)
+		claims, err = m.liveClaims(ctx, l, p)
 	} else {
 		res.Source = SourceProbe
 		var dry probed
-		dry, err = m.probe(ctx, p, login, selection{})
+		dry, err = m.probe(ctx, l, p, login, selection{})
 		claims = dry.claims
 	}
 	if err == nil {
@@ -165,7 +188,10 @@ func (m *Manager) currentClaims(ctx context.Context, p registry.Profile, login L
 	return snapshot.Claims, fmt.Errorf("check profile %s, using an old snapshot: %w", p.Name, err)
 }
 
-func (m *Manager) liveClaims(ctx context.Context, unit platform.Unit) ([]collision.Claim, error) {
+func (m *Manager) liveClaims(ctx context.Context, l *lock, p registry.Profile) ([]collision.Claim, error) {
+	unit := platform.Unit{Profile: p.Name}
+	// The unit can restart, and its gate takes the lock.
+	l.release()
 	if _, err := m.waitDaemon(ctx, unit); err != nil {
 		return nil, err
 	}
@@ -173,5 +199,17 @@ func (m *Manager) liveClaims(ctx context.Context, unit platform.Unit) ([]collisi
 	if err != nil {
 		return nil, err
 	}
-	return m.snapshot(ctx, unit.Profile, r)
+	if _, _, err := m.relock(ctx, l, p); err != nil {
+		return nil, err
+	}
+	claims, err := m.claims(ctx, p.Name, r)
+	if err != nil {
+		return nil, err
+	}
+	hidden, err := m.hiddenRoutes(ctx, p, claims)
+	if err != nil {
+		return nil, err
+	}
+	claims = append(claims, hidden...)
+	return claims, m.Store.SaveSnapshot(registry.NewNetworks(p.Name, claims))
 }

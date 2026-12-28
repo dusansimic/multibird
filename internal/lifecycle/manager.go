@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -56,9 +57,8 @@ type Timing struct {
 	// LoginTimeout limits "netbird up", which includes the login of the user.
 	LoginTimeout time.Duration
 	// GateLockTimeout limits the wait of the start gate for the lock. It must
-	// be shorter than the start timeout of the unit (90 s): a unit that systemd
-	// stops because of its timeout fails, and a unit that the gate rejects is
-	// only skipped.
+	// be shorter than the start timeout of the unit (TimeoutStartSec=90): then
+	// the gate fails with a clear error, and systemd tries again.
 	GateLockTimeout time.Duration
 }
 
@@ -72,7 +72,7 @@ func DefaultTiming() Timing {
 		ConnectTimeout: 30 * time.Second,
 		LoginTimeout:   5 * time.Minute,
 
-		GateLockTimeout: 30 * time.Second,
+		GateLockTimeout: 60 * time.Second,
 	}
 }
 
@@ -180,9 +180,23 @@ func (m *Manager) otherClaims(reg *registry.Registry, name string) ([]collision.
 		if err != nil {
 			return nil, err
 		}
-		claims = append(claims, markStopped(n.Claims, stopped)...)
+		p, err := reg.Get(other)
+		if err != nil {
+			return nil, err
+		}
+		claims = append(claims, markStopped(unaccepted(p, n.Claims), stopped)...)
 	}
 	return claims, nil
+}
+
+// unaccepted returns the claims of a profile without the servers for which the
+// user accepted a route: another profile can then route them.
+func unaccepted(p registry.Profile, claims []collision.Claim) []collision.Claim {
+	return slices.DeleteFunc(slices.Clone(claims), func(c collision.Claim) bool {
+		return c.Kind == collision.KindTransport && slices.ContainsFunc(p.AllowOverlaps, func(a netip.Prefix) bool {
+			return a.Bits() <= c.Prefix.Bits() && a.Overlaps(c.Prefix)
+		})
+	})
 }
 
 func markStopped(claims []collision.Claim, stopped bool) []collision.Claim {
@@ -229,8 +243,8 @@ func blocked(r collision.Report) bool {
 	return slices.ContainsFunc(r.Findings, func(f collision.Finding) bool { return f.Severity == collision.Block })
 }
 
-// text returns the report as plain text.
-func text(r collision.Report) string {
+// reportText returns the report as plain text.
+func reportText(r collision.Report) string {
 	var b strings.Builder
 	// Writes to a Builder do not fail.
 	_ = collision.Render(&b, r)

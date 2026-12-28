@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/dusansimic/multibird/internal/lifecycle"
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // namedOrAll accepts profile names or --all.
@@ -31,10 +32,16 @@ func (a *app) upCommand() *cobra.Command {
 		Long: `Check the networks of profiles, then start them. A profile with a collision does
 not start, and the network of this computer does not change.
 
+A collision is also a route of the profile that contains a network from a routing
+table that the computer reads after the main table (for example a route of the
+normal NetBird service), and a server of the profile that is inside a route of a
+running profile.
+
 --skip-route removes a routed network from a profile, and --use-route brings it
 back. The profile keeps this. Both also work while the profile runs. A route that
 comes back is checked first. "multibird status <name>" shows the routes and their
 IDs, and "multibird exec <name> -- networks list" shows the same from NetBird.
+Give one ID for each --skip-route or --use-route, and repeat the flag for more.
 
 --enable starts the profiles at boot, after a successful start. At boot, the last
 known networks of each profile are checked again, and a profile with a collision
@@ -102,8 +109,9 @@ does not start: "multibird status" shows why.`,
 		},
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "start all profiles")
-	cmd.Flags().StringSliceVar(&skip, "skip-route", nil, "do not use this network ID of the profile (the profile keeps this)")
-	cmd.Flags().StringSliceVar(&use, "use-route", nil, "use this network ID of the profile again")
+	// A network ID can have commas and quotes, so each flag takes one ID.
+	cmd.Flags().StringArrayVar(&skip, "skip-route", nil, "do not use this network ID of the profile (the profile keeps this); repeat for more")
+	cmd.Flags().StringArrayVar(&use, "use-route", nil, "use this network ID of the profile again; repeat for more")
 	cmd.Flags().StringSliceVar(&allow, "allow-overlap", nil, "accept collisions in this network (the profile keeps this)")
 	cmd.Flags().BoolVar(&strict, "strict", false, "block a route that has a smaller host network in it")
 	cmd.Flags().BoolVar(&enable, "enable", false, "start the profiles at boot")
@@ -128,7 +136,7 @@ func (a *app) printUp(res lifecycle.UpResult, failed bool) error {
 		if _, err := fmt.Fprintf(a.stdout, `%s: the guard skips the route %s: %s
        The guard uses it again when the collision is gone. To skip it always:
        multibird up %s --skip-route %s
-`, name, printable(r.ID), printable(r.Reason), name, printable(r.ID)); err != nil {
+`, name, text.Line(r.ID), text.Line(r.Reason), name, text.ShellWord(r.ID)); err != nil {
 			return err
 		}
 	}
@@ -142,7 +150,7 @@ func (a *app) printUp(res lifecycle.UpResult, failed bool) error {
 	}
 	address := ""
 	if full := res.Status.FullStatus; full != nil {
-		address = ", address " + full.LocalPeer.IP
+		address = ", address " + text.Line(full.LocalPeer.IP)
 	}
 	_, err := fmt.Fprintf(a.stdout, "%s: connected%s, interface %s\n", name, address, res.Profile.Interface())
 	return err

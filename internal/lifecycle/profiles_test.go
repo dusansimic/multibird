@@ -320,8 +320,9 @@ func TestSet(t *testing.T) {
 	if err != nil || p.ManagementURL != url {
 		t.Errorf("profile = %+v, %v", p, err)
 	}
-	if _, err := os.Stat(config); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the configuration with the old server: %v, want none", err)
+	// Nothing of the old server or of its identity is left.
+	if c := w.netbirdProfile("a"); c["PrivateKey"] != nil || server(c) != "https://new.test:443" {
+		t.Errorf("the configuration after the change of the server = %v", c)
 	}
 	if key, err := os.ReadFile(w.paths.SetupKey("a")); err != nil || string(key) != "NEW\n" {
 		t.Errorf("setup key = %q, %v", key, err)

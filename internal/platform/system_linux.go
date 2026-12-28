@@ -76,7 +76,7 @@ func (l linuxSystem) Leftovers(ctx context.Context, profiles []string) ([]Leftov
 	for _, link := range links {
 		iface := link.Attrs().Name
 		if name, ok := wanted(iface); ok {
-			found = append(found, Leftover{name, "interface " + iface, []string{"ip", "link", "delete", iface}})
+			found = append(found, Leftover{Profile: name, What: "interface " + iface, Command: []string{"ip", "link", "delete", iface}})
 		}
 	}
 
@@ -89,8 +89,8 @@ func (l linuxSystem) Leftovers(ctx context.Context, profiles []string) ([]Leftov
 				name, ok := strings.CutPrefix(t.Table, "netbird-")
 				if ok && (profiles == nil || slices.Contains(profiles, name)) {
 					found = append(found, Leftover{
-						name, "nftables table " + t.Family + " " + t.Table,
-						[]string{"nft", "delete", "table", t.Family, t.Table},
+						Profile: name, What: "nftables table " + t.Family + " " + t.Table,
+						Command: []string{"nft", "delete", "table", t.Family, t.Table},
 					})
 				}
 			}
@@ -110,8 +110,8 @@ func (l linuxSystem) Leftovers(ctx context.Context, profiles []string) ([]Leftov
 		for _, rule := range netbirdRules(string(out)) {
 			if name, ok := wanted(rule.iface); ok {
 				found = append(found, Leftover{
-					name, program + " rule " + strings.Join(rule.args, " "),
-					append([]string{program, "-D"}, rule.args...),
+					Profile: name, What: program + " rule " + strings.Join(rule.args, " "),
+					Command: append([]string{program, "-D"}, rule.args...), Rule: true,
 				})
 			}
 		}

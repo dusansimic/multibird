@@ -14,6 +14,9 @@ const (
 	exitUsage     = 2
 	exitCollision = 3
 	exitLogin     = 4
+	// exitBusy is only the code of the start gate. It makes systemd fail the
+	// start, and not skip it.
+	exitBusy = 255
 )
 
 // usageError is a wrong use of the command line.
@@ -28,7 +31,7 @@ type statusError int
 func (s statusError) Error() string { return "exit status " + strconv.Itoa(int(s)) }
 
 // severity orders the exit codes of more than one failure: the highest wins.
-var severity = map[int]int{exitOK: 0, exitLogin: 1, exitCollision: 2, exitError: 3, exitUsage: 4}
+var severity = map[int]int{exitOK: 0, exitLogin: 1, exitCollision: 2, exitError: 3, exitUsage: 4, exitBusy: 5}
 
 // exitCode returns the exit code for err. For joined errors, it is the worst of
 // them.
@@ -56,6 +59,8 @@ func exitCode(err error) int {
 		}
 	}
 	switch {
+	case errors.Is(err, lifecycle.ErrBusy):
+		return exitBusy
 	case errors.Is(err, lifecycle.ErrCollision):
 		return exitCollision
 	case errors.Is(err, lifecycle.ErrLoginRequired):

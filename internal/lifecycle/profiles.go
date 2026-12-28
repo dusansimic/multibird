@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/dusansimic/multibird/internal/netbird"
@@ -15,15 +14,26 @@ import (
 	"github.com/dusansimic/multibird/internal/registry"
 )
 
-// configFile is the NetBird profile in the state directory of a profile. It is
-// the profile "default" of its daemon.
-func (m *Manager) configFile(name string) string {
-	return filepath.Join(m.Paths.ProfileDir(name), "default.json")
+// ensureConfig writes the NetBird profile of a profile that has none, so that
+// its daemon makes a new identity and does not copy an old one.
+func (m *Manager) ensureConfig(p registry.Profile) error {
+	_, err := os.Stat(m.Paths.Config(p.Name))
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	data, err := netbird.NewConfig(p.Interface(), p.Port(), p.ManagementURL)
+	if err != nil {
+		return fmt.Errorf("profile %s: %w", p.Name, err)
+	}
+	if err := m.makeStateDir(p.Name); err != nil {
+		return err
+	}
+	return registry.WriteFile(m.Paths.Config(p.Name), data, 0o600)
 }
 
 // config reads the NetBird profile of a profile. ok is false if there is none.
 func (m *Manager) config(name string) (c netbird.Config, ok bool, err error) {
-	data, err := os.ReadFile(m.configFile(name))
+	data, err := os.ReadFile(m.Paths.Config(name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return c, false, nil
 	}
@@ -102,13 +112,14 @@ func (m *Manager) Add(ctx context.Context, name string, o AddOptions) (registry.
 		}
 	}
 
-	// A new identity has no routes that the guard removed.
+	// A new identity has no routes that the guard removed, and nothing of a
+	// profile that never started.
 	if !old {
-		if err := m.Store.RemoveGuardMemory(name); err != nil {
+		if err := errors.Join(m.Store.RemoveGuardMemory(name), m.Store.PurgeState(name)); err != nil {
 			return p, err
 		}
 	}
-	if err := m.makeStateDir(name); err != nil {
+	if err := m.ensureConfig(p); err != nil {
 		return p, err
 	}
 	if o.SetupKey != nil {
@@ -164,6 +175,14 @@ func (m *Manager) Set(ctx context.Context, name string, o SetOptions) error {
 	if running(state) {
 		return fmt.Errorf("profile %s runs: stop it first with multibird down %s", name, name)
 	}
+	// A start that runs uses the settings.
+	held, err := m.Store.Held(name)
+	if err != nil {
+		return err
+	}
+	if held {
+		return fmt.Errorf("another multibird command works on profile %s: try again when it ends", name)
+	}
 	if err := m.makeStateDir(name); err != nil {
 		return err
 	}
@@ -178,7 +197,7 @@ func (m *Manager) Set(ctx context.Context, name string, o SetOptions) error {
 		}
 		// The daemon of a failed login saved the old server. It has no identity
 		// that a server knows.
-		if err := os.Remove(m.configFile(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := os.Remove(m.Paths.Config(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("profile %s: %w", name, err)
 		}
 		p.ManagementURL = *o.ManagementURL
@@ -188,6 +207,9 @@ func (m *Manager) Set(ctx context.Context, name string, o SetOptions) error {
 		if err := m.Store.Save(reg); err != nil {
 			return err
 		}
+	}
+	if err := m.ensureConfig(p); err != nil {
+		return err
 	}
 	if o.SetupKey != nil {
 		return registry.WriteFile(m.Paths.SetupKey(name), o.SetupKey, 0o600)
@@ -277,7 +299,7 @@ func (m *Manager) Import(ctx context.Context, handle, as string) (res ImportResu
 	if err := m.makeStateDir(name); err != nil {
 		return res, err
 	}
-	if err := registry.WriteFile(m.configFile(name), config, 0o600); err != nil {
+	if err := registry.WriteFile(m.Paths.Config(name), config, 0o600); err != nil {
 		return res, err
 	}
 	if err := m.Store.MarkLoggedIn(name); err != nil {
@@ -368,7 +390,8 @@ func (m *Manager) Remove(ctx context.Context, name string, purge bool) (res Remo
 	if err := m.Store.Save(reg); err != nil {
 		return res, err
 	}
-	if purge {
+	// Without an identity, the directory has nothing to keep.
+	if purge || (!hasState && stateErr == nil) {
 		return res, m.Store.PurgeState(name)
 	}
 	if hasState {

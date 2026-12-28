@@ -1,10 +1,12 @@
 package registry
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 )
 
@@ -12,7 +14,8 @@ import (
 // only on request, and never anything outside of the directory of the profiles.
 
 // HasState reports whether a profile has state, also one that is not in the
-// registry. A symbolic link is an error: multibird does not make one, so it
+// registry. A NetBird profile without a key, which multibird writes before the
+// first start, is not state. A symbolic link is an error: multibird does not make one, so it
 // does not follow it and does not delete through it.
 func (s *Store) HasState(profile string) (bool, error) {
 	if err := ValidateName(profile); err != nil {
@@ -33,7 +36,22 @@ func (s *Store) HasState(profile string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read the state of profile %s: %w", profile, err)
 	}
+	if len(entries) == 1 && entries[0].Type().IsRegular() && filepath.Join(dir, entries[0].Name()) == s.paths.Config(profile) {
+		return s.hasKey(profile)
+	}
 	return len(entries) > 0, nil
+}
+
+// hasKey reports whether the NetBird profile of a profile has a private key. A
+// file that cannot be read as one can have it.
+func (s *Store) hasKey(profile string) (bool, error) {
+	data, err := os.ReadFile(s.paths.Config(profile))
+	if err != nil {
+		return false, fmt.Errorf("read the state of profile %s: %w", profile, err)
+	}
+	var config struct{ PrivateKey string }
+	read := json.Unmarshal(data, &config) == nil
+	return !read || config.PrivateKey != "", nil
 }
 
 // StateNames returns the names that have a state directory with content.

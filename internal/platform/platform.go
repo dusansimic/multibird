@@ -5,6 +5,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"net/netip"
 
 	"github.com/dusansimic/multibird/internal/collision"
 )
@@ -70,6 +71,13 @@ type HostNet interface {
 	// Claims returns the networks and addresses that the host uses. It does not
 	// include anything that belongs to the interfaces in exclude.
 	Claims(ctx context.Context, exclude []string) ([]collision.Claim, error)
+	// Routes returns the destinations of the routes of one interface in the
+	// main table, without those that never collide. These are the networks that
+	// NetBird installed on it.
+	Routes(ctx context.Context, iface string) ([]netip.Prefix, error)
+	// HasInterface reports whether an interface exists, also one without an
+	// address or a route.
+	HasInterface(ctx context.Context, iface string) (bool, error)
 }
 
 // Problem is one thing on the host that does not let a profile work correctly.
@@ -94,6 +102,9 @@ type Leftover struct {
 	What string
 	// Command removes it.
 	Command []string
+	// Rule is true for a rule of iptables. It can be an identical rule of the
+	// user, so it is only removed after a daemon that did not stop cleanly.
+	Rule bool
 }
 
 // The owners of a FilterChain that NetBird handles without a rule of the user.

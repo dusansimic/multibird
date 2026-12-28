@@ -43,6 +43,7 @@ Environment=PATH=/usr/local/libexec/multibird/bin
 StateDirectory=multibird/profiles/%i
 StateDirectoryMode=0700
 RuntimeDirectory=multibird/%i
+TimeoutStartSec=90
 Restart=on-failure
 RestartSec=5
 [Install]

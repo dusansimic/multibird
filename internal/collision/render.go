@@ -8,7 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
+
+	"github.com/dusansimic/multibird/internal/text"
 )
 
 // Report is the data for the text output of one profile.
@@ -19,6 +20,9 @@ type Report struct {
 	Findings  []Finding
 	// Starting adds the result and hints for a start that a BLOCK stopped.
 	Starting bool
+	// Stopped is true if the BLOCK showed only after the start, so the profile
+	// was stopped again.
+	Stopped bool
 }
 
 const (
@@ -49,7 +53,11 @@ func Render(w io.Writer, r Report) error {
 
 	blocked := slices.DeleteFunc(slices.Clone(r.Findings), func(f Finding) bool { return f.Severity != Block })
 	if r.Starting && len(blocked) > 0 {
-		b.WriteString("Not started. The host network is unchanged.\n")
+		if r.Stopped {
+			b.WriteString("Stopped the profile again: the collision showed only after the start.\n")
+		} else {
+			b.WriteString("Not started. The host network is unchanged.\n")
+		}
 		writeHints(&b, r.Profile, blocked)
 	}
 
@@ -71,7 +79,7 @@ func writeHeader(b *strings.Builder, r Report) {
 	}
 	slices.SortFunc(overlays, comparePrefixes)
 
-	fmt.Fprintf(b, "%-*s", severityWidth, printable(r.Profile)+"  ")
+	fmt.Fprintf(b, "%-*s", severityWidth, text.Line(r.Profile)+"  ")
 	if len(overlays) > 0 {
 		names := make([]string, 0, len(overlays))
 		for _, p := range slices.Compact(overlays) {
@@ -91,34 +99,42 @@ func writeHints(b *strings.Builder, profile string, blocked []Finding) {
 		return
 	}
 
-	command := "multibird up " + shellWord(profile)
+	command := func(profile string) string { return "multibird up " + text.ShellWord(profile) }
 
+	// A route is skipped in the profile that has it. For a server in a route,
+	// this is the other profile.
 	var routes, overlaps []string
+	owner := ""
 	skippable, acceptable := true, true
-	for _, f := range blocked {
-		if f.Candidate.RouteID == "" {
+	for i, f := range blocked {
+		route, profileOfRoute := f.Candidate.RouteID, profile
+		if f.Rule == RuleServerRouted {
+			route, profileOfRoute = f.Host.RouteID, f.Host.Profile
+		}
+		if route == "" || (i > 0 && profileOfRoute != owner) {
 			skippable = false
 		}
+		owner = profileOfRoute
 		if !f.Acceptable() {
 			acceptable = false
 		}
-		routes = append(routes, f.Candidate.RouteID)
+		routes = append(routes, route)
 		overlaps = append(overlaps, f.Overlap().String())
 	}
 
-	hint := func(label, flag string, values []string) {
+	hint := func(label, command, flag string, values []string) {
 		slices.Sort(values)
 		fmt.Fprintf(b, "  %-*s%s", hintWidth, label, command)
 		for _, v := range slices.Compact(values) {
-			fmt.Fprintf(b, " %s %s", flag, shellWord(v))
+			fmt.Fprintf(b, " %s %s", flag, text.ShellWord(v))
 		}
 		b.WriteByte('\n')
 	}
 	if skippable {
-		hint("Skip the route:", "--skip-route", routes)
+		hint("Skip the route:", command(owner), "--skip-route", routes)
 	}
 	if acceptable {
-		hint("Accept the overlap:", "--allow-overlap", overlaps)
+		hint("Accept the overlap:", command(profile), "--allow-overlap", overlaps)
 	}
 }
 
@@ -131,30 +147,32 @@ func prefixText(c Claim) string {
 
 // describe returns a short text that tells the user where a claim comes from.
 func describe(c Claim) string {
-	profile := printable(c.Profile)
+	profile := text.Line(c.Profile)
 	switch {
 	case profile != "" && c.Kind == KindOverlay:
 		return profile + " overlay" + stoppedText(c)
+	case profile != "" && c.Kind == KindRouted && c.RouteID == "" && c.Interface != "":
+		return profile + " network on " + text.Line(c.Interface) + " that NetBird does not list" + stoppedText(c)
 	case profile != "" && (c.Kind == KindRouted || c.Kind == KindDomain):
-		text := profile + " route"
+		desc := profile + " route"
 		if c.RouteID != "" {
-			text += fmt.Sprintf(" %s (id %s)", strconv.Quote(cmp.Or(c.Name, c.RouteID)), printable(c.RouteID))
+			desc += fmt.Sprintf(" %s (id %s)", strconv.Quote(cmp.Or(c.Name, c.RouteID)), text.Line(c.RouteID))
 		}
 		if c.Kind == KindDomain {
-			text += ", domain address"
+			desc += ", domain address"
 		}
-		return text + stoppedText(c)
+		return desc + stoppedText(c)
 	case profile != "" && c.Kind == KindDNSAll:
 		return profile + " DNS server for all domains" + stoppedText(c)
 	case profile != "" && c.Kind == KindTransport:
-		return profile + " " + printable(cmp.Or(c.Label, "server"))
+		return profile + " " + text.Line(cmp.Or(c.Label, "server"))
 	}
 
 	parts := slices.DeleteFunc([]string{c.Interface, c.Label}, func(s string) bool { return s == "" })
 	if len(parts) == 0 {
 		parts = []string{string(c.Kind)}
 	}
-	return printable(strings.Join(parts, ", "))
+	return text.Line(strings.Join(parts, ", "))
 }
 
 func stoppedText(c Claim) string {
@@ -185,6 +203,16 @@ func hostText(f Finding) string {
 			}
 		}
 		notes = slices.Compact(notes)
+	case RuleRouteShadows:
+		notes = append(notes, "The route of the profile takes its traffic: the host reads this table after the main table.")
+		for _, c := range f.Also {
+			if c.Kind.isPoint() {
+				notes = append(notes, fmt.Sprintf("Contains %s %s.", pointName(c), Normalize(c.Prefix).Addr()))
+			}
+		}
+		notes = slices.Compact(notes)
+	case RuleServerRouted:
+		notes = append(notes, "This route would take the traffic to the server.")
 	case RuleRouteContains:
 		notes = append(notes, fmt.Sprintf("Remote %s will be hidden.", prefixText(f.Host)))
 	case RuleStopped:
@@ -198,11 +226,11 @@ func hostText(f Finding) string {
 		notes = append(notes, "Accepted with --allow-overlap.")
 	}
 
-	text := describe(f.Host)
+	desc := describe(f.Host)
 	if len(notes) > 0 {
-		text += ". " + strings.Join(notes, " ")
+		desc += ". " + strings.Join(notes, " ")
 	}
-	return text
+	return desc
 }
 
 func pointName(c Claim) string {
@@ -212,29 +240,6 @@ func pointName(c Claim) string {
 	case KindDNS:
 		return "DNS server"
 	default:
-		return printable(cmp.Or(c.Label, "server"))
+		return text.Line(cmp.Or(c.Label, "server"))
 	}
-}
-
-// printable removes control characters: names come from a remote server and
-// must not control the terminal.
-func printable(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) {
-			return r
-		}
-		return '?'
-	}, s)
-}
-
-// shellWord quotes s for a shell if this is necessary.
-func shellWord(s string) string {
-	s = printable(s)
-	plain := func(r rune) bool {
-		return r < unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("-_.:/", r))
-	}
-	if s != "" && strings.IndexFunc(s, func(r rune) bool { return !plain(r) }) < 0 {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

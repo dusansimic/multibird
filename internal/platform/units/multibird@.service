@@ -22,6 +22,9 @@ Environment=PATH={{.WrapperDir}}
 StateDirectory=multibird/profiles/%i
 StateDirectoryMode=0700
 RuntimeDirectory=multibird/%i
+# The gate waits up to 60 s for another command, and then fails: systemd tries
+# again after a short time.
+TimeoutStartSec=90
 Restart=on-failure
 RestartSec=5
 

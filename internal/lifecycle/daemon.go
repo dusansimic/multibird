@@ -119,7 +119,7 @@ func read(ctx context.Context, d Daemon) (reading, error) {
 	if r.status.FullStatus.NetworksRevision == 0 {
 		return r, errors.New("no network map yet")
 	}
-	r.networks, err = d.Networks(ctx)
+	r.networks, err = listNetworks(ctx, d)
 	return r, err
 }
 
